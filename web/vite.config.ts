@@ -26,6 +26,27 @@ export default defineConfig(({ mode }) => {
         '@': fileURLToPath(new URL('./src', import.meta.url)),
       },
     },
+    build: {
+      chunkSizeWarningLimit: 900,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
+              return 'vendor-echarts'
+            }
+            if (id.includes('node_modules/element-plus') || id.includes('node_modules/@element-plus')) {
+              return 'vendor-element-plus'
+            }
+            if (id.includes('node_modules/vant')) {
+              return 'vendor-vant'
+            }
+            if (id.includes('node_modules/vue') || id.includes('node_modules/pinia')) {
+              return 'vendor-vue'
+            }
+          },
+        },
+      },
+    },
     server: {
       port: 5173,
       proxy: {

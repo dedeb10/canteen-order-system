@@ -20,6 +20,10 @@ export type BatchState = 'PLANNED' | 'STARTED' | 'CLOSED'
 
 export type PaymentChannel = 'WECHAT' | 'ALIPAY'
 
+export type PaymentClientEnv = 'MOBILE_BROWSER'
+
+export type PaymentLaunchMode = 'REDIRECT' | 'FORM_HTML' | 'QUERY_STATUS'
+
 export type PaymentState = 'CREATED' | 'PENDING' | 'SUCCEEDED' | 'CLOSED' | 'FAILED' | 'UNKNOWN'
 
 export type RefundState = 'PENDING' | 'SUCCEEDED' | 'FAILED'
@@ -88,6 +92,41 @@ export interface Stall {
   enabled: boolean
 }
 
+export interface Station {
+  id: string
+  stallId: string
+  name: string
+  enabled: boolean
+}
+
+export interface Shift {
+  id: string
+  stationId: string
+  serviceDate: string
+  startAt: string
+  endAt: string
+  version: number
+}
+
+export interface Variant {
+  id: string
+  label: string
+  stationId: string
+  maxBatchQty: number
+  batchMinutes: number
+  enabled: boolean
+}
+
+export interface Dish {
+  id: string
+  stallId: string
+  name: string
+  category: string
+  description: string
+  imageUrl: string
+  variants: Variant[]
+}
+
 export interface MenuItem {
   id: string
   stallId: string
@@ -115,7 +154,7 @@ export interface Slot {
   endAt: string
   quota: number
   occupied: number
-  availableQty: number
+  remaining: number
   enabled: boolean
   version: number
 }
@@ -157,25 +196,29 @@ export interface OrderItem {
   specLabel: string
   unitPriceFen: number
   quantity: number
+  lineAmountFen: number
 }
 
 export interface PaymentAttempt {
   id: string
+  orderId: string
   channel: PaymentChannel
-  outTradeNo: string
   amountFen: number
   state: PaymentState
-  paidAt?: string
+}
+
+export interface PaymentLaunch {
+  attempt: PaymentAttempt
+  mode: PaymentLaunchMode
+  redirectUrl?: string
+  formHtml?: string
 }
 
 export interface Refund {
   id: string
   paymentId: string
-  outRefundNo: string
   amountFen: number
   state: RefundState
-  reason: string
-  confirmedAt?: string
 }
 
 export interface Order {
@@ -191,15 +234,36 @@ export interface Order {
   delayed: boolean
   pickupOverdue: boolean
   version: number
-  holdUntil?: string
-  pickupCode?: string
-  payments?: PaymentAttempt[]
-  refunds?: Refund[]
   createdAt: string
-  paidAt?: string
+  holdUntil?: string
+  startedAt?: string
   readyAt?: string
   pickedUpAt?: string
-  cancelledAt?: string
+  pickupCode?: string
+  payments: PaymentAttempt[]
+  refunds: Refund[]
+}
+
+export interface StaffOrder {
+  id: string
+  orderNo: string
+  stallId: string
+  stallName: string
+  pickupLocation: string
+  slot: Slot
+  items: OrderItem[]
+  totalFen: number
+  state: OrderState
+  delayed: boolean
+  pickupOverdue: boolean
+  version: number
+  createdAt: string
+  holdUntil?: string
+  startedAt?: string
+  readyAt?: string
+  pickedUpAt?: string
+  payments: PaymentAttempt[]
+  refunds: Refund[]
 }
 
 export interface Batch {
@@ -238,9 +302,9 @@ export interface KitchenCard {
 }
 
 export interface DishCount {
-  dishId: string
-  dishName: string
+  slotId: string
   variantId: string
+  name: string
   specLabel: string
   pendingQty: number
   preparingQty: number
@@ -261,12 +325,32 @@ export interface Board {
   batches: Batch[]
 }
 
+export interface PickupLookup {
+  code: string
+}
+
+export interface PickupMatch {
+  orderId: string
+  orderNo: string
+  items: OrderItem[]
+  state: OrderState
+  version: number
+}
+
+export interface PickupConfirm {
+  orderId: string
+  code: string
+  version: number
+}
+
 export interface Metrics {
-  bookedPortions: number
-  pickedUpPortions: number
-  paidFen: number
+  orders: number
+  bookedQty: number
+  readyOrders: number
+  pickedUpOrders: number
+  receivedFen: number
   refundedFen: number
-  netFen: number
+  netReceivedFen: number
 }
 
 export interface Overview {

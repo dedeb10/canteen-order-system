@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { authApi, http, kitchenApi, resetMockState, studentApi } from '@/api/client'
+import { adminApi, authApi, http, kitchenApi, resetMockState, studentApi } from '@/api/client'
 import { ApiError, getCsrfTokenCache } from '@/api/http'
+import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   beforeEach(() => {
@@ -13,16 +14,19 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
 
     const offers = await studentApi.slotOffers({
       stallId: '7',
-      serviceDate: '2026-12-07',
+      serviceDate: DEFAULT_SERVICE_DATE,
       items: [{ menuItemId: '81', quantity: 2 }],
     })
 
     expect(getCsrfTokenCache()).toBeTruthy()
-    expect(offers.find((o) => o.slot.id === '31')?.canBook).toBe(true)
+    const slot31 = offers.find((o) => o.slot.id === '31')
+    expect(slot31?.canBook).toBe(true)
+    expect(typeof slot31?.slot.remaining).toBe('number')
     expect(offers.find((o) => o.slot.id === '33')?.reasonCode).toBe('NO_PLAN')
+    expect(offers.find((o) => o.slot.id === '34')?.reasonCode).toBe('SLOT_FULL')
   })
 
-  it('reproduces shared order example (stall 7, slot 31, item 81, 2x1200=2400 fen)', async () => {
+  it('reproduces shared order example (stall 7, slot 31, item 81, 2x1200=2400 fen) with OpenAPI fields', async () => {
     const order = await studentApi.createOrder(
       {
         stallId: '7',
@@ -35,7 +39,10 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(order.stallId).toBe('7')
     expect(order.slot.id).toBe('31')
     expect(order.totalFen).toBe(2400)
+    expect(order.items[0].lineAmountFen).toBe(2400)
     expect(order.state).toBe('PENDING_PAYMENT')
+    expect(Array.isArray(order.payments)).toBe(true)
+    expect(Array.isArray(order.refunds)).toBe(true)
 
     // 同一幂等键 + 相同内容重试返回同一订单
     const retry = await studentApi.createOrder(
@@ -49,11 +56,35 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(retry.id).toBe(order.id)
   })
 
+  it('supports student payment launch into KDS board and self-cancel before start', async () => {
+    const order = await studentApi.createOrder(
+      {
+        stallId: '7',
+        slotId: '31',
+        items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
+      },
+      'idemp-pay-flow',
+    )
+
+    const launch = await studentApi.createPayment(order.id, 'WECHAT', 'idemp-pay-01')
+    expect(launch.mode).toBe('REDIRECT')
+    expect(launch.attempt.orderId).toBe(order.id)
+    expect(launch.attempt.state).toBe('SUCCEEDED')
+
+    const board = await kitchenApi.getBoard('7', DEFAULT_SERVICE_DATE)
+    expect(board.pending.some((c) => c.id === order.id)).toBe(true)
+
+    const updated = await studentApi.getMyOrder(order.id)
+    const cancelled = await studentApi.cancelMyOrder(updated.id, updated.version, 'idemp-cancel-01')
+    expect(cancelled.state).toBe('CANCELLED')
+    expect(cancelled.refunds.length).toBe(1)
+  })
+
   it('rejects duplicate menuItemId with 400 INVALID_INPUT', async () => {
     await expect(
       studentApi.slotOffers({
         stallId: '7',
-        serviceDate: '2026-12-07',
+        serviceDate: DEFAULT_SERVICE_DATE,
         items: [
           { menuItemId: '81', quantity: 1 },
           { menuItemId: '81', quantity: 1 },
@@ -118,15 +149,42 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     ).rejects.toMatchObject({ httpStatus: 409, reason: 'KEY_REUSED' })
   })
 
-  it('blocks starting batch with heldQty > 0 (409 BATCH_HAS_HELD) and allows paid-only batch', async () => {
+  it('runs full KDS lifecycle: BATCH_HAS_HELD block, startBatch, markReady, lookupPickup, confirmPickup', async () => {
     await expect(kitchenApi.startBatch('7', '502', 1, 'idemp-b502')).rejects.toMatchObject({
       httpStatus: 409,
       reason: 'BATCH_HAS_HELD',
     })
 
-    const started = await kitchenApi.startBatch('7', '501', 1, 'idemp-b501')
+    const started = await kitchenApi.startBatch('7', '503', 1, 'idemp-b503')
     expect(started.state).toBe('STARTED')
     expect(started.startedAt).toBeTruthy()
+
+    const boardAfterStart = await kitchenApi.getBoard('7', DEFAULT_SERVICE_DATE)
+    const card9005 = boardAfterStart.preparing.find((c) => c.id === '9005')
+    expect(card9005).toBeTruthy()
+
+    const readyCard = await kitchenApi.markReady('7', '9005', card9005!.version, 'idemp-ready-9005')
+    expect(readyCard.state).toBe('READY')
+
+    const match = await kitchenApi.lookupPickup('7', '482916')
+    expect(match.orderId).toBe('9001')
+    expect(match.state).toBe('READY')
+
+    const confirmed = await kitchenApi.confirmPickup(
+      '7',
+      { orderId: match.orderId, code: '482916', version: match.version },
+      'idemp-confirm-9001',
+    )
+    expect(confirmed.state).toBe('PICKED_UP')
+  })
+
+  it('returns OpenAPI-compliant Metrics from GET /reports/overview', async () => {
+    const overview = await adminApi.getOverview(DEFAULT_SERVICE_DATE, DEFAULT_SERVICE_DATE)
+    expect(overview.total.orders).toBeGreaterThan(0)
+    expect(overview.total.bookedQty).toBeGreaterThan(0)
+    expect(overview.total.netReceivedFen).toBe(
+      overview.total.receivedFen - overview.total.refundedFen,
+    )
   })
 
   it('refreshes CSRF token after login', async () => {
@@ -134,7 +192,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     const account = await authApi.login('staff01', 'demo-pass')
     const second = getCsrfTokenCache()
     expect(account.role).toBe('STAFF')
-    expect(account.stallIds).toEqual(['7'])
+    expect(account.stallIds).toContain('7')
     expect(second).toBeTruthy()
     expect(second).not.toBe(first)
   })

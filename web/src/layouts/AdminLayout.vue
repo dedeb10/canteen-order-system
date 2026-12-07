@@ -1,45 +1,135 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
+import {
+  Box,
+  Calendar,
+  DataAnalysis,
+  Dish,
+  Expand,
+  Fold,
+  List,
+  Money,
+  OfficeBuilding,
+  Shop,
+  Timer,
+  User,
+} from '@element-plus/icons-vue'
 import { isMockEnabled } from '@/api/client'
+import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 const route = useRoute()
+const collapsed = ref(false)
 const activePath = computed(() => route.path)
 
-const navItems = [
-  { path: '/admin', label: '运营总览' },
-  { path: '/admin/canteens', label: '食堂与档口' },
-  { path: '/admin/menu', label: '菜品与每日菜单' },
-  { path: '/admin/slots', label: '取餐时段' },
-  { path: '/admin/stations', label: '工位与班次' },
-  { path: '/admin/orders', label: '订单查询' },
-  { path: '/admin/exceptions', label: '异常资金与退款' },
-  { path: '/admin/accounts', label: '账号与权限' },
+const menuGroups = [
+  {
+    title: '运营看板',
+    items: [{ path: '/admin', label: '系统概览', icon: DataAnalysis }],
+  },
+  {
+    title: '食堂基础',
+    items: [
+      { path: '/admin/canteens', label: '食堂管理', icon: OfficeBuilding },
+      { path: '/admin/stalls', label: '档口管理', icon: Shop },
+    ],
+  },
+  {
+    title: '菜单与库存',
+    items: [
+      { path: '/admin/dishes', label: '菜品管理', icon: Dish },
+      { path: '/admin/daily-menu', label: '每日菜单', icon: Calendar },
+      { path: '/admin/inventory', label: '库存管理', icon: Box },
+    ],
+  },
+  {
+    title: '履约与调度',
+    items: [
+      { path: '/admin/orders', label: '订单管理', icon: List },
+      { path: '/admin/prep', label: '备餐管理', icon: Timer },
+    ],
+  },
+  {
+    title: '资金与系统',
+    items: [
+      { path: '/admin/exceptions', label: '异常资金', icon: Money },
+      { path: '/admin/accounts', label: '账号权限', icon: User },
+    ],
+  },
 ]
 </script>
 
 <template>
   <div class="admin-shell">
-    <aside class="admin-sidebar">
-      <div class="admin-logo">食堂调度管理端</div>
-      <el-menu :default-active="activePath" router class="admin-menu">
-        <el-menu-item v-for="item in navItems" :key="item.path" :index="item.path">
-          <span>{{ item.label }}</span>
-        </el-menu-item>
-      </el-menu>
+    <aside class="admin-sidebar" :class="{ collapsed }">
+      <div class="sidebar-brand">
+        <span class="brand-badge">食</span>
+        <div v-if="!collapsed" class="brand-text">
+          <div class="brand-name">食堂调度管理端</div>
+          <div class="brand-sub">Canteen Ops Console</div>
+        </div>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div v-for="group in menuGroups" :key="group.title" class="nav-group">
+          <div v-if="!collapsed" class="nav-group-title">{{ group.title }}</div>
+          <router-link
+            v-for="item in group.items"
+            :key="item.path"
+            :to="item.path"
+            class="nav-item"
+            :class="{ active: activePath === item.path }"
+            :title="collapsed ? item.label : undefined"
+          >
+            <el-icon class="nav-icon" :size="17"><component :is="item.icon" /></el-icon>
+            <span v-if="!collapsed" class="nav-label">{{ item.label }}</span>
+          </router-link>
+        </div>
+      </div>
+
+      <div v-if="!collapsed" class="sidebar-footer">
+        <div class="footer-env">
+          <span class="env-dot" />
+          <span>{{ isMockEnabled ? '契约 Mock 数据源' : 'Spring Boot 后端' }}</span>
+        </div>
+        <div class="footer-ver">OpenAPI v0.2.0</div>
+      </div>
     </aside>
 
     <div class="admin-body">
       <header class="admin-topbar">
-        <div class="admin-breadcrumb">
-          <span>{{ route.meta.title || '管理工作台' }}</span>
-          <el-tag size="small" :type="isMockEnabled ? 'warning' : 'success'">
-            {{ isMockEnabled ? '契约 Mock' : '后端联调' }}
-          </el-tag>
+        <div class="topbar-left">
+          <button
+            type="button"
+            class="collapse-btn"
+            :aria-label="collapsed ? '展开侧栏' : '折叠侧栏'"
+            @click="collapsed = !collapsed"
+          >
+            <el-icon :size="18">
+              <Expand v-if="collapsed" />
+              <Fold v-else />
+            </el-icon>
+          </button>
+
+          <div class="page-heading">
+            <span class="page-title">{{ route.meta.title || '系统概览' }}</span>
+            <span class="page-sep">/</span>
+            <span class="page-date tabular-nums">供餐日 {{ DEFAULT_SERVICE_DATE }}</span>
+          </div>
         </div>
-        <div class="admin-links">
-          <router-link to="/student">学生端</router-link>
-          <router-link to="/kitchen">后厨 KDS</router-link>
+
+        <div class="topbar-right">
+          <div class="portal-links">
+            <router-link to="/student" class="portal-link">学生订餐端</router-link>
+            <router-link to="/kitchen" class="portal-link">后厨 KDS 大屏</router-link>
+          </div>
+          <el-tag size="small" :type="isMockEnabled ? 'warning' : 'success'" effect="light">
+            {{ isMockEnabled ? 'Mock 模式' : '后端联调' }}
+          </el-tag>
+          <div class="operator-pill">
+            <span class="avatar-dot">A</span>
+            <span class="op-name">admin01</span>
+          </div>
         </div>
       </header>
 
@@ -54,29 +144,140 @@ const navItems = [
 .admin-shell {
   min-height: 100vh;
   display: flex;
-  background: #f5f7fa;
-  color: #303133;
+  background: #f4f6f9;
+  color: #111827;
 }
 
 .admin-sidebar {
-  width: 220px;
+  width: 236px;
   flex-shrink: 0;
   background: #ffffff;
-  border-right: 1px solid #e4e7ed;
+  border-right: 1px solid #e5e7eb;
+  display: flex;
+  flex-direction: column;
+  transition: width 0.2s ease;
 }
 
-.admin-logo {
-  height: 56px;
+.admin-sidebar.collapsed {
+  width: 68px;
+}
+
+.sidebar-brand {
+  height: 60px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
-  padding: 0 20px;
-  font-size: 16px;
-  font-weight: 700;
-  border-bottom: 1px solid #e4e7ed;
+  gap: 10px;
+  border-bottom: 1px solid #f1f5f9;
 }
 
-.admin-menu {
-  border-right: none;
+.brand-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-size: 15px;
+  font-weight: 800;
+  color: #111827;
+  line-height: 1.2;
+}
+
+.brand-sub {
+  font-size: 11px;
+  color: #6b7280;
+  margin-top: 2px;
+}
+
+.sidebar-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-group-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #9ca3af;
+  padding: 0 10px 4px;
+  letter-spacing: 0.4px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: #4b5563;
+  font-size: 13.5px;
+  font-weight: 600;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.admin-sidebar.collapsed .nav-item {
+  justify-content: center;
+  padding: 0;
+}
+
+.nav-item:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.nav-item.active {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.nav-icon {
+  flex-shrink: 0;
+}
+
+.sidebar-footer {
+  padding: 12px 14px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.footer-env {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.env-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+}
+
+.footer-ver {
+  margin-top: 3px;
+  color: #9ca3af;
 }
 
 .admin-body {
@@ -87,31 +288,122 @@ const navItems = [
 }
 
 .admin-topbar {
-  height: 56px;
+  height: 60px;
   background: #ffffff;
-  border-bottom: 1px solid #e4e7ed;
-  padding: 0 20px;
+  border-bottom: 1px solid #e5e7eb;
+  padding: 0 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
+  position: sticky;
+  top: 0;
+  z-index: 20;
 }
 
-.admin-breadcrumb {
+.topbar-left {
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-weight: 600;
+  gap: 12px;
 }
 
-.admin-links {
+.collapse-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid #e5e7eb;
+  background: #ffffff;
+  color: #4b5563;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.collapse-btn:hover {
+  background: #f9fafb;
+  color: #111827;
+}
+
+.page-heading {
   display: flex;
-  gap: 14px;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #111827;
+}
+
+.page-sep {
+  color: #d1d5db;
+}
+
+.page-date {
   font-size: 13px;
-  color: #409eff;
+  color: #6b7280;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.portal-links {
+  display: flex;
+  gap: 8px;
+}
+
+.portal-link {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #374151;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid #e5e7eb;
+  background: #f9fafb;
+  transition: all 0.15s ease;
+}
+
+.portal-link:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.operator-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 999px;
+  background: #f3f4f6;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.avatar-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .admin-main {
   flex: 1;
-  padding: 20px;
+  padding: 22px 24px 28px;
+  max-width: 1600px;
+  width: 100%;
+  margin: 0 auto;
 }
 </style>

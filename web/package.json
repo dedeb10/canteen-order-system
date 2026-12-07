@@ -12,7 +12,9 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@element-plus/icons-vue": "^2.3.2",
     "axios": "^1.8.4",
+    "echarts": "^6.1.0",
     "element-plus": "^2.9.7",
     "pinia": "^2.3.1",
     "vant": "^4.9.18",

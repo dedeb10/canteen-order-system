@@ -1,13 +1,6 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
-import StudentLayout from '@/layouts/StudentLayout.vue'
-import KitchenLayout from '@/layouts/KitchenLayout.vue'
-import AdminLayout from '@/layouts/AdminLayout.vue'
-import StudentHomeView from '@/views/student/StudentHomeView.vue'
-import StudentOrdersView from '@/views/student/StudentOrdersView.vue'
-import KitchenBoardView from '@/views/kitchen/KitchenBoardView.vue'
-import AdminOverviewView from '@/views/admin/AdminOverviewView.vue'
-import AdminSectionPlaceholder from '@/views/admin/AdminSectionPlaceholder.vue'
 
+// 三端独立布局与页面按需分包懒加载，移动端无需加载管理端 Element Plus / ECharts
 export const routes: RouteRecordRaw[] = [
   {
     path: '/',
@@ -15,65 +8,115 @@ export const routes: RouteRecordRaw[] = [
   },
   {
     path: '/student',
-    component: StudentLayout,
+    component: () => import('@/layouts/StudentLayout.vue'),
     children: [
-      { path: '', name: 'student-home', component: StudentHomeView, meta: { title: '学生点餐' } },
-      { path: 'orders', name: 'student-orders', component: StudentOrdersView, meta: { title: '我的订单' } },
+      {
+        path: '',
+        name: 'student-home',
+        component: () => import('@/views/student/StudentHomeView.vue'),
+        meta: { title: '点餐首页' },
+      },
+      {
+        path: 'dish/:id',
+        name: 'student-dish-detail',
+        component: () => import('@/views/student/StudentDishDetailView.vue'),
+        meta: { title: '菜品详情' },
+      },
+      {
+        path: 'cart',
+        name: 'student-cart',
+        component: () => import('@/views/student/StudentCartView.vue'),
+        meta: { title: '购物车' },
+      },
+      {
+        path: 'checkout',
+        name: 'student-checkout',
+        component: () => import('@/views/student/StudentCheckoutView.vue'),
+        meta: { title: '预约取餐' },
+      },
+      {
+        path: 'orders',
+        name: 'student-orders',
+        component: () => import('@/views/student/StudentOrdersView.vue'),
+        meta: { title: '我的订单' },
+      },
     ],
   },
   {
     path: '/kitchen',
-    component: KitchenLayout,
+    component: () => import('@/layouts/KitchenLayout.vue'),
     children: [
-      { path: '', name: 'kitchen-board', component: KitchenBoardView, meta: { title: '后厨备餐看板' } },
+      {
+        path: '',
+        name: 'kitchen-board',
+        component: () => import('@/views/kitchen/KitchenBoardView.vue'),
+        meta: { title: '后厨备餐看板' },
+      },
     ],
   },
   {
     path: '/admin',
-    component: AdminLayout,
+    component: () => import('@/layouts/AdminLayout.vue'),
     children: [
-      { path: '', name: 'admin-overview', component: AdminOverviewView, meta: { title: '运营总览' } },
+      {
+        path: '',
+        name: 'admin-overview',
+        component: () => import('@/views/admin/AdminOverviewView.vue'),
+        meta: { title: '系统概览' },
+      },
       {
         path: 'canteens',
         name: 'admin-canteens',
-        component: AdminSectionPlaceholder,
-        meta: { title: '食堂与档口', endpoint: '/admin/canteens' },
+        component: () => import('@/views/admin/AdminCanteensView.vue'),
+        meta: { title: '食堂管理' },
       },
       {
-        path: 'menu',
-        name: 'admin-menu',
-        component: AdminSectionPlaceholder,
-        meta: { title: '菜品与每日菜单', endpoint: '/staff/stalls/{stallId}/menu-items' },
+        path: 'stalls',
+        name: 'admin-stalls',
+        component: () => import('@/views/admin/AdminStallsView.vue'),
+        meta: { title: '档口管理' },
       },
       {
-        path: 'slots',
-        name: 'admin-slots',
-        component: AdminSectionPlaceholder,
-        meta: { title: '取餐时段', endpoint: '/staff/stalls/{stallId}/slots' },
+        path: 'dishes',
+        name: 'admin-dishes',
+        component: () => import('@/views/admin/AdminDishesView.vue'),
+        meta: { title: '菜品管理' },
       },
       {
-        path: 'stations',
-        name: 'admin-stations',
-        component: AdminSectionPlaceholder,
-        meta: { title: '工位与班次', endpoint: '/staff/stalls/{stallId}/stations' },
+        path: 'daily-menu',
+        name: 'admin-daily-menu',
+        component: () => import('@/views/admin/AdminDailyMenuView.vue'),
+        meta: { title: '每日菜单' },
       },
       {
         path: 'orders',
         name: 'admin-orders',
-        component: AdminSectionPlaceholder,
-        meta: { title: '订单查询', endpoint: '/staff/stalls/{stallId}/orders' },
+        component: () => import('@/views/admin/AdminOrdersView.vue'),
+        meta: { title: '订单管理' },
+      },
+      {
+        path: 'prep',
+        name: 'admin-prep',
+        component: () => import('@/views/admin/AdminPrepView.vue'),
+        meta: { title: '备餐管理' },
+      },
+      {
+        path: 'inventory',
+        name: 'admin-inventory',
+        component: () => import('@/views/admin/AdminInventoryView.vue'),
+        meta: { title: '库存管理' },
       },
       {
         path: 'exceptions',
         name: 'admin-exceptions',
-        component: AdminSectionPlaceholder,
-        meta: { title: '异常资金与退款', endpoint: '/admin/payment-exceptions' },
+        component: () => import('@/views/admin/AdminExceptionsView.vue'),
+        meta: { title: '异常资金与退款' },
       },
       {
         path: 'accounts',
         name: 'admin-accounts',
-        component: AdminSectionPlaceholder,
-        meta: { title: '账号与权限', endpoint: '/admin/accounts' },
+        component: () => import('@/views/admin/AdminAccountsView.vue'),
+        meta: { title: '账号与权限' },
       },
     ],
   },

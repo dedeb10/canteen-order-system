@@ -1,7 +1,17 @@
-import type { BatchState, ErrorReason, OrderState, PaymentChannel, RefundState } from '@/types/api'
+import type {
+  BatchState,
+  ErrorReason,
+  OrderState,
+  PaymentChannel,
+  PaymentState,
+  RefundState,
+  Role,
+} from '@/types/api'
+
+export const DEFAULT_SERVICE_DATE = '2026-12-07'
 
 /**
- * 仅在展示层将整型“分”格式化为元字符串（如 2400 -> "24.00" 或 "¥24.00"）。
+ * 仅在展示层将整型“分”格式化为元字符串（如 2400 -> "¥24.00" 或 "24.00"）。
  * 使用整数运算避免浮点误差。
  */
 export function formatFenToYuan(fen: number, withSymbol = true): string {
@@ -35,6 +45,26 @@ export function formatTimeHMS(isoDateTime?: string): string {
   return match ? match[1] : isoDateTime
 }
 
+/**
+ * 提取 ISO-8601 时间字符串中的 YYYY-MM-DD HH:mm。
+ */
+export function formatDateTimeHM(isoDateTime?: string): string {
+  if (!isoDateTime) return '--'
+  const match = isoDateTime.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/)
+  return match ? `${match[1]} ${match[2]}` : isoDateTime
+}
+
+/**
+ * 计算两个带偏移 ISO-8601 时间之间的分钟差（至少为 0），用于 KDS 等待/制作时长显示。
+ */
+export function diffMinutes(fromIso?: string, toIso?: string): number {
+  if (!fromIso || !toIso) return 0
+  const fromMs = Date.parse(fromIso)
+  const toMs = Date.parse(toIso)
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0
+  return Math.max(0, Math.floor((toMs - fromMs) / 60000))
+}
+
 export const ORDER_STATE_LABELS: Record<OrderState, string> = {
   PENDING_PAYMENT: '待支付',
   PENDING_PREP: '待备餐',
@@ -55,10 +85,25 @@ export const PAYMENT_CHANNEL_LABELS: Record<PaymentChannel, string> = {
   ALIPAY: '支付宝手机网站',
 }
 
+export const PAYMENT_STATE_LABELS: Record<PaymentState, string> = {
+  CREATED: '已创建',
+  PENDING: '支付中',
+  SUCCEEDED: '已入账',
+  CLOSED: '已关闭',
+  FAILED: '支付失败',
+  UNKNOWN: '状态待查',
+}
+
 export const REFUND_STATE_LABELS: Record<RefundState, string> = {
   PENDING: '退款处理中',
   SUCCEEDED: '退款成功',
   FAILED: '退款失败',
+}
+
+export const ROLE_LABELS: Record<Role, string> = {
+  STUDENT: '学生',
+  STAFF: '档口工作人员',
+  ADMIN: '平台管理员',
 }
 
 export const ERROR_REASON_LABELS: Record<ErrorReason, string> = {

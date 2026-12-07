@@ -1,0 +1,93 @@
+import type { BatchState, ErrorReason, OrderState, PaymentChannel, RefundState } from '@/types/api'
+
+/**
+ * 仅在展示层将整型“分”格式化为元字符串（如 2400 -> "24.00" 或 "¥24.00"）。
+ * 使用整数运算避免浮点误差。
+ */
+export function formatFenToYuan(fen: number, withSymbol = true): string {
+  if (!Number.isFinite(fen)) {
+    return withSymbol ? '¥0.00' : '0.00'
+  }
+  const intFen = Math.trunc(fen)
+  const sign = intFen < 0 ? '-' : ''
+  const absFen = Math.abs(intFen)
+  const yuan = Math.floor(absFen / 100)
+  const cents = String(absFen % 100).padStart(2, '0')
+  const value = `${sign}${yuan}.${cents}`
+  return withSymbol ? `${sign}¥${yuan}.${cents}` : value
+}
+
+/**
+ * 提取带偏移 ISO-8601 时间字符串中的 HH:mm，用于时段与排程展示。
+ */
+export function formatTimeHM(isoDateTime?: string): string {
+  if (!isoDateTime) return '--:--'
+  const match = isoDateTime.match(/T(\d{2}:\d{2})/)
+  return match ? match[1] : isoDateTime
+}
+
+/**
+ * 提取带偏移 ISO-8601 时间字符串中的 HH:mm:ss，用于 KDS 服务端时钟与开工时刻。
+ */
+export function formatTimeHMS(isoDateTime?: string): string {
+  if (!isoDateTime) return '--:--:--'
+  const match = isoDateTime.match(/T(\d{2}:\d{2}:\d{2})/)
+  return match ? match[1] : isoDateTime
+}
+
+export const ORDER_STATE_LABELS: Record<OrderState, string> = {
+  PENDING_PAYMENT: '待支付',
+  PENDING_PREP: '待备餐',
+  PREPARING: '备餐中',
+  READY: '待取餐',
+  PICKED_UP: '已领取',
+  CANCELLED: '已取消',
+}
+
+export const BATCH_STATE_LABELS: Record<BatchState, string> = {
+  PLANNED: '已排程',
+  STARTED: '制作中',
+  CLOSED: '已关闭',
+}
+
+export const PAYMENT_CHANNEL_LABELS: Record<PaymentChannel, string> = {
+  WECHAT: '微信支付 H5',
+  ALIPAY: '支付宝手机网站',
+}
+
+export const REFUND_STATE_LABELS: Record<RefundState, string> = {
+  PENDING: '退款处理中',
+  SUCCEEDED: '退款成功',
+  FAILED: '退款失败',
+}
+
+export const ERROR_REASON_LABELS: Record<ErrorReason, string> = {
+  INVALID_INPUT: '请求参数无效',
+  LOGIN_REQUIRED: '请先登录账号',
+  SCOPE_DENIED: '当前账号无权访问该资源',
+  NOT_FOUND: '资源不存在或不可见',
+  MENU_UNAVAILABLE: '菜品已售罄或停售',
+  SLOT_FULL: '当前取餐时段已约满',
+  NO_PLAN: '当前时段工位排程已满',
+  PRICE_CHANGED: '菜品价格已变化，请重新确认',
+  STATE_CHANGED: '状态已更新，请刷新后重试',
+  BATCH_HAS_HELD: '批次含待支付预留，暂不可提前开工',
+  KEY_REUSED: '幂等键重复但请求内容不一致',
+  PAYMENT_PENDING: '存在未决支付尝试，请先核实结果',
+  CHANNEL_UNAVAILABLE: '支付渠道暂不可用',
+  PICKUP_INVALID: '取餐码无效或不可核销',
+  VERSION_CONFLICT: '数据版本已冲突，请刷新后重试',
+}
+
+export function getErrorReasonLabel(reason?: string): string {
+  if (!reason) return '请求失败'
+  return ERROR_REASON_LABELS[reason as ErrorReason] ?? reason
+}
+
+/**
+ * 生成写操作幂等键；同一业务动作重试时由调用方保留并复用同一个键。
+ */
+export function createIdempotencyKey(prefix = 'cmd'): string {
+  const rand = Math.random().toString(36).slice(2, 10)
+  return `${prefix}-${Date.now()}-${rand}`
+}

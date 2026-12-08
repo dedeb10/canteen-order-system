@@ -151,6 +151,71 @@ function normalizePath(url?: string, baseURL?: string): string {
   return withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`
 }
 
+/**
+ * 合并 URL query string 与 Axios config.params，确保直接拼 URL 或传 params 对象行为一致。
+ */
+function extractQueryParams(config: InternalAxiosRequestConfig): Record<string, string> {
+  const merged: Record<string, string> = {}
+  const rawUrl = config.url || ''
+  const qIndex = rawUrl.indexOf('?')
+  if (qIndex !== -1) {
+    const search = new URLSearchParams(rawUrl.slice(qIndex + 1))
+    search.forEach((value, key) => {
+      merged[key] = value
+    })
+  }
+  if (config.params && typeof config.params === 'object') {
+    for (const [key, value] of Object.entries(config.params as Record<string, unknown>)) {
+      if (value !== undefined && value !== null && value !== '') {
+        merged[key] = String(value)
+      }
+    }
+  }
+  return merged
+}
+
+function isIsoDate(val?: string): val is string {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val)
+}
+
+function isPositiveInt(val: unknown): val is number {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 1
+}
+
+function isNonNegativeInt(val: unknown): val is number {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0
+}
+
+function parsePagination(
+  params: Record<string, string>,
+): { ok: true; page: number; pageSize: number } | { ok: false; message: string } {
+  let page = 1
+  let pageSize = 20
+  if (params.page !== undefined && params.page !== '') {
+    const parsed = Number(params.page)
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      return { ok: false, message: 'page 必须为大于等于 1 的整数' }
+    }
+    page = parsed
+  }
+  if (params.pageSize !== undefined && params.pageSize !== '') {
+    const parsed = Number(params.pageSize)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+      return { ok: false, message: 'pageSize 必须为 1 到 100 之间的整数' }
+    }
+    pageSize = parsed
+  }
+  return { ok: true, page, pageSize }
+}
+
+function slicePage<T>(list: T[], page: number, pageSize: number): PageResult<T> {
+  const start = (page - 1) * pageSize
+  return {
+    total: list.length,
+    records: list.slice(start, start + pageSize),
+  }
+}
+
 function readHeader(config: InternalAxiosRequestConfig, name: string): string {
   const headers = config.headers as
     | { get?: (key: string) => unknown; [key: string]: unknown }
@@ -253,7 +318,7 @@ export function createContractMockAdapter(): {
   const adapter: AxiosAdapter = async (config) => {
     const method = (config.method || 'GET').toUpperCase()
     const path = normalizePath(config.url, config.baseURL)
-    const params = (config.params ?? {}) as Record<string, string | number | undefined>
+    const params = extractQueryParams(config)
 
     // 非 GET/HEAD 请求强制校验 X-CSRF-Token（对齐 openapi-v0.2.0.json）
     if (method !== 'GET' && method !== 'HEAD') {
@@ -316,10 +381,16 @@ export function createContractMockAdapter(): {
     const menuMatch = path.match(/^\/stalls\/([^/]+)\/menu$/)
     if (method === 'GET' && menuMatch) {
       const stallId = menuMatch[1]
+      const serviceDate = params.serviceDate
+      if (!isIsoDate(serviceDate)) {
+        return buildErrorRejection(config, 400, '缺少或无效的供餐日期 serviceDate', {
+          reason: 'INVALID_INPUT',
+        })
+      }
       const category = params.category ? String(params.category) : ''
       const keyword = params.keyword ? String(params.keyword).trim().toLowerCase() : ''
       const list = state.menuItems.filter((m) => {
-        if (m.stallId !== stallId) return false
+        if (m.stallId !== stallId || m.serviceDate !== serviceDate) return false
         if (category && category !== '全部' && m.category !== category) return false
         if (
           keyword &&
@@ -346,13 +417,61 @@ export function createContractMockAdapter(): {
     // 3. 学生试算时段、下单、支付与取消
     if (method === 'POST' && path === '/student/slot-offers') {
       const body = parseJsonBody<Cart>(config.data)
-      if (!body.items?.length || hasDuplicateMenuItemIds(body.items)) {
-        return buildErrorRejection(config, 400, 'items 中不得包含重复的 menuItemId', {
+      if (
+        !body.stallId ||
+        !isIsoDate(body.serviceDate) ||
+        !Array.isArray(body.items) ||
+        !body.items.length ||
+        hasDuplicateMenuItemIds(body.items)
+      ) {
+        return buildErrorRejection(config, 400, '购物车参数无效或 items 中包含重复的 menuItemId', {
           reason: 'INVALID_INPUT',
         })
       }
+      for (const it of body.items) {
+        if (!it.menuItemId || !isPositiveInt(it.quantity)) {
+          return buildErrorRejection(config, 400, '餐品数量必须为大于等于 1 的正整数', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+      }
+
+      const stall = state.stalls.find((s) => s.id === body.stallId && s.enabled)
+      if (!stall) {
+        return buildErrorRejection(config, 404, '指定档口不存在或已停用', { reason: 'NOT_FOUND' })
+      }
+      for (const it of body.items) {
+        const menu = state.menuItems.find((m) => m.id === it.menuItemId)
+        if (!menu) {
+          return buildErrorRejection(config, 404, `菜单项 ${it.menuItemId} 不存在`, {
+            reason: 'NOT_FOUND',
+          })
+        }
+        if (menu.stallId !== body.stallId) {
+          return buildErrorRejection(config, 400, '菜单项不属于当前档口，跨档口请分别试算与下单', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+      }
+
+      // 严格按请求供餐日筛选时段，无该日样例时返回空数组
+      const stallSlots = state.slots.filter(
+        (s) => s.stallId === body.stallId && s.serviceDate === body.serviceDate && s.enabled,
+      )
+      if (stallSlots.length === 0) {
+        return buildSuccessResponse(config, [])
+      }
+
+      for (const it of body.items) {
+        const menu = state.menuItems.find((m) => m.id === it.menuItemId)
+        if (menu && menu.serviceDate !== body.serviceDate) {
+          return buildErrorRejection(config, 400, '菜单项供餐日与试算日期不一致', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+      }
+
       const totalQty = body.items.reduce((sum, it) => sum + it.quantity, 0)
-      const stallSlots = state.slots.filter((s) => s.stallId === body.stallId && s.enabled)
       const offers: SlotOffer[] = stallSlots.map((slot) => {
         if (slot.id === '33') {
           return { slot, canBook: false, reasonCode: 'NO_PLAN' }
@@ -367,10 +486,31 @@ export function createContractMockAdapter(): {
 
     if (method === 'POST' && path === '/student/orders') {
       const body = parseJsonBody<CreateOrder>(config.data)
-      if (!body.items?.length || hasDuplicateMenuItemIds(body.items)) {
-        return buildErrorRejection(config, 400, 'items 中不得包含重复的 menuItemId', {
+      if (
+        !body.stallId ||
+        !body.slotId ||
+        !Array.isArray(body.items) ||
+        !body.items.length ||
+        hasDuplicateMenuItemIds(body.items)
+      ) {
+        return buildErrorRejection(config, 400, '下单参数无效或 items 中包含重复的 menuItemId', {
           reason: 'INVALID_INPUT',
         })
+      }
+
+      for (const it of body.items) {
+        if (
+          !it.menuItemId ||
+          !isPositiveInt(it.quantity) ||
+          !isNonNegativeInt(it.expectedUnitPriceFen)
+        ) {
+          return buildErrorRejection(
+            config,
+            400,
+            '数量必须为正整数且预期单价（分）必须为非负整数',
+            { reason: 'INVALID_INPUT' },
+          )
+        }
       }
 
       const idempKey = readHeader(config, 'Idempotency-Key')
@@ -391,18 +531,18 @@ export function createContractMockAdapter(): {
         })
       }
 
-      if (body.slotId === '33') {
-        return buildErrorRejection(config, 409, '当前时段的炒制工位已排满', {
-          reason: 'NO_PLAN',
-          alternativeSlotIds: ['32'],
-        })
+      // 更新任何 Mock 状态前，先校验档口、时段与菜单项的归属及供餐日一致性
+      const stall = state.stalls.find((s) => s.id === body.stallId && s.enabled)
+      if (!stall) {
+        return buildErrorRejection(config, 404, '指定档口不存在或已停用', { reason: 'NOT_FOUND' })
       }
       const slot = state.slots.find((s) => s.id === body.slotId)
-      const totalQty = body.items.reduce((sum, it) => sum + it.quantity, 0)
-      if (body.slotId === '34' || !slot || !slot.enabled || slot.remaining < totalQty) {
-        return buildErrorRejection(config, 409, '当前取餐时段名额已满', {
-          reason: 'SLOT_FULL',
-          alternativeSlotIds: ['31', '32'],
+      if (!slot) {
+        return buildErrorRejection(config, 404, '所选取餐时段不存在', { reason: 'NOT_FOUND' })
+      }
+      if (slot.stallId !== body.stallId) {
+        return buildErrorRejection(config, 400, '所选取餐时段不属于指定档口，禁止跨档口建单', {
+          reason: 'INVALID_INPUT',
         })
       }
 
@@ -411,7 +551,22 @@ export function createContractMockAdapter(): {
       const matchedMenus: Array<{ menu: MenuItem; qty: number }> = []
       for (const reqItem of body.items) {
         const menu = state.menuItems.find((m) => m.id === reqItem.menuItemId)
-        if (!menu || !menu.onSale || menu.availableQty < reqItem.quantity) {
+        if (!menu) {
+          return buildErrorRejection(config, 404, `菜单项 ${reqItem.menuItemId} 不存在`, {
+            reason: 'NOT_FOUND',
+          })
+        }
+        if (menu.stallId !== body.stallId) {
+          return buildErrorRejection(config, 400, '菜单项不属于指定档口，跨档口请分别下单', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        if (menu.serviceDate !== slot.serviceDate) {
+          return buildErrorRejection(config, 400, '菜单项供餐日与所选取餐时段日期不一致', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        if (!menu.onSale || menu.availableQty < reqItem.quantity) {
           return buildErrorRejection(config, 409, '所选菜品余量不足或已停售', {
             reason: 'MENU_UNAVAILABLE',
           })
@@ -436,7 +591,32 @@ export function createContractMockAdapter(): {
         })
       }
 
-      // 原子预留配额
+      if (slot.id === '33') {
+        return buildErrorRejection(config, 409, '当前时段的炒制工位已排满', {
+          reason: 'NO_PLAN',
+          alternativeSlotIds: ['32'],
+        })
+      }
+      const totalQty = body.items.reduce((sum, it) => sum + it.quantity, 0)
+      if (slot.id === '34' || !slot.enabled || slot.remaining < totalQty) {
+        const alternatives = state.slots
+          .filter(
+            (s) =>
+              s.stallId === body.stallId &&
+              s.serviceDate === slot.serviceDate &&
+              s.enabled &&
+              s.id !== '33' &&
+              s.id !== slot.id &&
+              s.remaining >= totalQty,
+          )
+          .map((s) => s.id)
+        return buildErrorRejection(config, 409, '当前取餐时段名额已满', {
+          reason: 'SLOT_FULL',
+          alternativeSlotIds: alternatives,
+        })
+      }
+
+      // 所有校验通过后原子预留配额
       for (const { menu, qty } of matchedMenus) {
         menu.occupied += qty
         menu.availableQty = Math.max(0, menu.quota - menu.occupied)
@@ -446,11 +626,10 @@ export function createContractMockAdapter(): {
       slot.remaining = Math.max(0, slot.quota - slot.occupied)
       slot.version += 1
 
-      const stall = state.stalls.find((s) => s.id === body.stallId) ?? state.stalls[0]
       const seqNo = state.orders.length + 10
       const created: Order = {
         id: String(9000 + seqNo),
-        orderNo: `CO20261207${String(seqNo).padStart(4, '0')}`,
+        orderNo: `CO${slot.serviceDate.replace(/-/g, '')}${String(seqNo).padStart(4, '0')}`,
         stallId: stall.id,
         stallName: stall.name,
         pickupLocation: stall.pickupLocation,
@@ -461,8 +640,8 @@ export function createContractMockAdapter(): {
         delayed: false,
         pickupOverdue: false,
         version: 1,
-        createdAt: `${SERVICE_DATE}T11:48:00+08:00`,
-        holdUntil: `${SERVICE_DATE}T11:53:00+08:00`,
+        createdAt: `${slot.serviceDate}T11:48:00+08:00`,
+        holdUntil: `${slot.serviceDate}T11:53:00+08:00`,
         payments: [],
         refunds: [],
       }
@@ -473,15 +652,15 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/student/orders') {
+      const paging = parsePagination(params)
+      if (!paging.ok) {
+        return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
+      }
       const stateFilter = params.state ? String(params.state) : ''
       const filtered = stateFilter
         ? state.orders.filter((o) => o.state === stateFilter)
         : state.orders
-      const page: PageResult<Order> = {
-        total: filtered.length,
-        records: filtered,
-      }
-      return buildSuccessResponse(config, page)
+      return buildSuccessResponse(config, slicePage(filtered, paging.page, paging.pageSize))
     }
 
     const myOrderMatch = path.match(/^\/student\/orders\/([^/]+)$/)
@@ -621,15 +800,29 @@ export function createContractMockAdapter(): {
     const boardMatch = path.match(/^\/staff\/stalls\/([^/]+)\/board$/)
     if (method === 'GET' && boardMatch) {
       const stallId = boardMatch[1]
+      const serviceDate = params.serviceDate
+      if (!isIsoDate(serviceDate)) {
+        return buildErrorRejection(config, 400, '缺少或无效的供餐日期 serviceDate', {
+          reason: 'INVALID_INPUT',
+        })
+      }
       const slotFilter = params.slotId ? String(params.slotId) : ''
       const stallStationIds = new Set(
         state.stations.filter((s) => s.stallId === stallId).map((s) => s.id),
       )
-      const stallBatches = state.batches.filter(
-        (b) => stallStationIds.has(b.stationId) && (!slotFilter || b.slotId === slotFilter),
-      )
+      const slotDateById = new Map(state.slots.map((s) => [s.id, s.serviceDate]))
+      const stallBatches = state.batches.filter((b) => {
+        if (!stallStationIds.has(b.stationId)) return false
+        const batchDate = slotDateById.get(b.slotId) ?? b.planStart.slice(0, 10)
+        if (batchDate !== serviceDate) return false
+        if (slotFilter && b.slotId !== slotFilter) return false
+        return true
+      })
       const stallOrders = state.orders.filter(
-        (o) => o.stallId === stallId && (!slotFilter || o.slot.id === slotFilter),
+        (o) =>
+          o.stallId === stallId &&
+          o.slot.serviceDate === serviceDate &&
+          (!slotFilter || o.slot.id === slotFilter),
       )
 
       const pending = stallOrders
@@ -822,76 +1015,94 @@ export function createContractMockAdapter(): {
 
     const staffOrdersMatch = path.match(/^\/staff\/stalls\/([^/]+)\/orders$/)
     if (method === 'GET' && staffOrdersMatch) {
+      const paging = parsePagination(params)
+      if (!paging.ok) {
+        return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
+      }
       const stallId = staffOrdersMatch[1]
+      const serviceDateFilter = params.serviceDate ? String(params.serviceDate) : ''
+      if (serviceDateFilter && !isIsoDate(serviceDateFilter)) {
+        return buildErrorRejection(config, 400, 'serviceDate 格式无效', { reason: 'INVALID_INPUT' })
+      }
       const stateFilter = params.state ? String(params.state) : ''
       const orderNoFilter = params.orderNo ? String(params.orderNo).trim().toLowerCase() : ''
       const list = state.orders
         .filter((o) => {
           if (o.stallId !== stallId) return false
+          if (serviceDateFilter && o.slot.serviceDate !== serviceDateFilter) return false
           if (stateFilter && o.state !== stateFilter) return false
           if (orderNoFilter && !o.orderNo.toLowerCase().includes(orderNoFilter)) return false
           return true
         })
         .map(toStaffOrder)
-      return buildSuccessResponse(config, { total: list.length, records: list } as PageResult<StaffOrder>)
+      return buildSuccessResponse(config, slicePage(list, paging.page, paging.pageSize))
     }
 
     // 5. 管理端报表、基础主数据、菜单、时段、工位、异常资金与账号
     if (method === 'GET' && path === '/reports/overview') {
-      const rangeStart = params.startDate ? String(params.startDate) : SERVICE_DATE
-      const rangeEnd = params.endDate ? String(params.endDate) : SERVICE_DATE
+      const rangeStart = params.startDate
+      const rangeEnd = params.endDate
+      if (!isIsoDate(rangeStart) || !isIsoDate(rangeEnd) || rangeStart > rangeEnd) {
+        return buildErrorRejection(config, 400, '缺少或无效的统计起止日期 startDate / endDate', {
+          reason: 'INVALID_INPUT',
+        })
+      }
       const stallFilter = params.stallId ? String(params.stallId) : ''
 
-      const baseByStall = [
-        {
-          stallId: '7',
-          values: {
-            orders: 64,
-            bookedQty: 92,
-            readyOrders: 12,
-            pickedUpOrders: 48,
-            receivedFen: 128600,
-            refundedFen: 2400,
-            netReceivedFen: 126200,
-          },
-        },
-        {
-          stallId: '8',
-          values: {
-            orders: 45,
-            bookedQty: 61,
-            readyOrders: 8,
-            pickedUpOrders: 35,
-            receivedFen: 109400,
-            refundedFen: 1800,
-            netReceivedFen: 107600,
-          },
-        },
-        {
-          stallId: '9',
-          values: {
-            orders: 38,
-            bookedQty: 54,
-            readyOrders: 6,
-            pickedUpOrders: 30,
-            receivedFen: 79800,
-            refundedFen: 1400,
-            netReceivedFen: 78400,
-          },
-        },
-        {
-          stallId: '10',
-          values: {
-            orders: 21,
-            bookedQty: 29,
-            readyOrders: 3,
-            pickedUpOrders: 17,
-            receivedFen: 49300,
-            refundedFen: 0,
-            netReceivedFen: 49300,
-          },
-        },
-      ]
+      // 仅当统计区间覆盖样例供餐日（2026-12-07）时返回该日统计；无数据日期返回空分组与全零指标
+      const coversSampleDate = rangeStart <= SERVICE_DATE && rangeEnd >= SERVICE_DATE
+      const baseByStall = coversSampleDate
+        ? [
+            {
+              stallId: '7',
+              values: {
+                orders: 64,
+                bookedQty: 92,
+                readyOrders: 12,
+                pickedUpOrders: 48,
+                receivedFen: 128600,
+                refundedFen: 2400,
+                netReceivedFen: 126200,
+              },
+            },
+            {
+              stallId: '8',
+              values: {
+                orders: 45,
+                bookedQty: 61,
+                readyOrders: 8,
+                pickedUpOrders: 35,
+                receivedFen: 109400,
+                refundedFen: 1800,
+                netReceivedFen: 107600,
+              },
+            },
+            {
+              stallId: '9',
+              values: {
+                orders: 38,
+                bookedQty: 54,
+                readyOrders: 6,
+                pickedUpOrders: 30,
+                receivedFen: 79800,
+                refundedFen: 1400,
+                netReceivedFen: 78400,
+              },
+            },
+            {
+              stallId: '10',
+              values: {
+                orders: 21,
+                bookedQty: 29,
+                readyOrders: 3,
+                pickedUpOrders: 17,
+                receivedFen: 49300,
+                refundedFen: 0,
+                netReceivedFen: 49300,
+              },
+            },
+          ]
+        : []
 
       const filtered = stallFilter
         ? baseByStall.filter((s) => s.stallId === stallFilter)
@@ -1042,9 +1253,15 @@ export function createContractMockAdapter(): {
     if (menuItemsMatch) {
       const stallId = menuItemsMatch[1]
       if (method === 'GET') {
+        const serviceDate = params.serviceDate
+        if (!isIsoDate(serviceDate)) {
+          return buildErrorRejection(config, 400, '缺少或无效的供餐日期 serviceDate', {
+            reason: 'INVALID_INPUT',
+          })
+        }
         return buildSuccessResponse(
           config,
-          state.menuItems.filter((m) => m.stallId === stallId),
+          state.menuItems.filter((m) => m.stallId === stallId && m.serviceDate === serviceDate),
         )
       }
       if (method === 'POST') {
@@ -1092,11 +1309,24 @@ export function createContractMockAdapter(): {
         onSale: boolean
         version: number
       }>(config.data)
+      if (
+        !isNonNegativeInt(body.unitPriceFen) ||
+        !isNonNegativeInt(body.quota) ||
+        !isNonNegativeInt(body.version)
+      ) {
+        return buildErrorRejection(config, 400, '价格、配额和版本号必须为非负整数', {
+          reason: 'INVALID_INPUT',
+        })
+      }
       if (body.version !== target.version) {
         return buildErrorRejection(config, 409, '菜单项版本冲突', { reason: 'VERSION_CONFLICT' })
       }
+      // 对齐 openapi-v0.2.0.json：新 quota 小于当前 occupied 返回 409 STATE_CHANGED
       if (body.quota < target.occupied) {
-        return buildErrorRejection(config, 400, '配额不得低于已占用份数', { reason: 'INVALID_INPUT' })
+        return buildErrorRejection(config, 409, '配额不得低于当前已占用份数', {
+          reason: 'STATE_CHANGED',
+          currentState: `occupied=${target.occupied}`,
+        })
       }
       target.unitPriceFen = body.unitPriceFen
       target.quota = body.quota
@@ -1110,9 +1340,15 @@ export function createContractMockAdapter(): {
     if (slotsMatch) {
       const stallId = slotsMatch[1]
       if (method === 'GET') {
+        const serviceDate = params.serviceDate
+        if (!isIsoDate(serviceDate)) {
+          return buildErrorRejection(config, 400, '缺少或无效的供餐日期 serviceDate', {
+            reason: 'INVALID_INPUT',
+          })
+        }
         return buildSuccessResponse(
           config,
-          state.slots.filter((s) => s.stallId === stallId),
+          state.slots.filter((s) => s.stallId === stallId && s.serviceDate === serviceDate),
         )
       }
       if (method === 'POST') {
@@ -1153,11 +1389,29 @@ export function createContractMockAdapter(): {
         enabled: boolean
         version: number
       }>(config.data)
+      if (!isNonNegativeInt(body.quota) || !isNonNegativeInt(body.version)) {
+        return buildErrorRejection(config, 400, '时段配额和版本号必须为非负整数', {
+          reason: 'INVALID_INPUT',
+        })
+      }
       if (body.version !== target.version) {
         return buildErrorRejection(config, 409, '时段版本冲突', { reason: 'VERSION_CONFLICT' })
       }
+      // 对齐 openapi-v0.2.0.json：新 quota 小于当前 occupied 或已有占用时改窗口均返回 409 STATE_CHANGED
       if (body.quota < target.occupied) {
-        return buildErrorRejection(config, 400, '时段配额不得低于已占用份数', { reason: 'INVALID_INPUT' })
+        return buildErrorRejection(config, 409, '时段配额不得低于当前已占用份数', {
+          reason: 'STATE_CHANGED',
+          currentState: `occupied=${target.occupied}`,
+        })
+      }
+      if (
+        target.occupied > 0 &&
+        (body.startAt !== target.startAt || body.endAt !== target.endAt)
+      ) {
+        return buildErrorRejection(config, 409, '已有预约占用该时段，禁止修改起止时间', {
+          reason: 'STATE_CHANGED',
+          currentState: `occupied=${target.occupied}`,
+        })
       }
       target.startAt = body.startAt
       target.endAt = body.endAt
@@ -1209,9 +1463,15 @@ export function createContractMockAdapter(): {
         state.stations.filter((s) => s.stallId === stallId).map((s) => s.id),
       )
       if (method === 'GET') {
+        const serviceDate = params.serviceDate
+        if (!isIsoDate(serviceDate)) {
+          return buildErrorRejection(config, 400, '缺少或无效的供餐日期 serviceDate', {
+            reason: 'INVALID_INPUT',
+          })
+        }
         return buildSuccessResponse(
           config,
-          state.shifts.filter((sh) => stationIds.has(sh.stationId)),
+          state.shifts.filter((sh) => stationIds.has(sh.stationId) && sh.serviceDate === serviceDate),
         )
       }
       if (method === 'POST') {
@@ -1235,11 +1495,14 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/admin/payment-exceptions') {
-      const page: PageResult<PaymentException> = {
-        total: state.paymentExceptions.length,
-        records: state.paymentExceptions,
+      const paging = parsePagination(params)
+      if (!paging.ok) {
+        return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
       }
-      return buildSuccessResponse(config, page)
+      return buildSuccessResponse(
+        config,
+        slicePage(state.paymentExceptions, paging.page, paging.pageSize),
+      )
     }
 
     const reconcileMatch = path.match(/^\/admin\/refunds\/([^/]+)\/reconcile$/)
@@ -1260,10 +1523,14 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/admin/accounts') {
-      return buildSuccessResponse(config, {
-        total: state.accounts.length,
-        records: state.accounts,
-      } as PageResult<Account>)
+      const paging = parsePagination(params)
+      if (!paging.ok) {
+        return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
+      }
+      return buildSuccessResponse(
+        config,
+        slicePage(state.accounts, paging.page, paging.pageSize),
+      )
     }
 
     if (method === 'POST' && path === '/admin/accounts') {

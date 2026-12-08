@@ -58,6 +58,7 @@ async function fetchSlotOffers() {
   if (!cart.currentStall || cart.items.length === 0) return
   loadingSlots.value = true
   errorText.value = ''
+  alternativeSlots.value = []
   try {
     offers.value = await studentApi.slotOffers({
       stallId: cart.currentStall.id,
@@ -67,6 +68,8 @@ async function fetchSlotOffers() {
     const firstValid = offers.value.find((o) => o.canBook)
     selectedSlotId.value = firstValid?.slot.id ?? ''
   } catch (err) {
+    offers.value = []
+    selectedSlotId.value = ''
     errorText.value = err instanceof Error ? err.message : '时段试算失败'
   } finally {
     loadingSlots.value = false
@@ -219,6 +222,10 @@ onMounted(async () => {
       </div>
 
       <div v-if="loadingSlots" class="slot-loading">正在核验工位排程可行性...</div>
+
+      <div v-else-if="offers.length === 0" class="slot-empty">
+        当前供餐日（{{ selectedDate }}）暂无可预约时段，请切换供餐日或档口
+      </div>
 
       <div v-else class="slot-grid">
         <button
@@ -503,11 +510,14 @@ onMounted(async () => {
   background: #fff5ef;
 }
 
-.slot-loading {
-  padding: 16px 0;
+.slot-loading,
+.slot-empty {
+  padding: 18px 12px;
   text-align: center;
   font-size: 12px;
   color: #8a7f76;
+  background: #faf7f2;
+  border-radius: 10px;
 }
 
 .slot-grid {

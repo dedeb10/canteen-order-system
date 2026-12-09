@@ -236,6 +236,72 @@ class M1IntegrationTest {
     }
 
     @Test
+    void canteenCreateRequiresAJsonStringAndBoolean() {
+        String path = "/admin/canteens";
+        String count = "SELECT COUNT(*) FROM canteen";
+        Integer before = jdbc.queryForObject(count, Integer.class);
+        List<Map<String, Object>> invalidBodies = List.of(
+                Map.of("name", "食堂一号", "enabled", 1),
+                Map.of("name", "食堂一号", "enabled", "true"),
+                Map.of("name", 123, "enabled", true),
+                Map.of("name", false, "enabled", true));
+        for (var body : invalidBodies) {
+            expectError(admin.post(path, body), 400, "INVALID_INPUT");
+            assertThat(jdbc.queryForObject(count, Integer.class)).isEqualTo(before);
+        }
+
+        var canteen = data(admin.post(path, named("食堂一号", true)));
+        assertThat(canteen.path("name").asText()).isEqualTo("食堂一号");
+        assertThat(canteen.path("enabled").asBoolean()).isTrue();
+        assertThat(jdbc.queryForObject(count, Integer.class)).isEqualTo(before + 1);
+    }
+
+    @Test
+    void menuCreateRequiresAnIntegerPriceAndAnIsoDateString() {
+        String stall = createStall(createCanteen(true), true);
+        String path = staffPath(stall, "/menu-items");
+        var valid = menu(createMenuVariant(stall), "2032-02-29", 1350, true);
+        List<Map<String, Object>> invalidFields = List.of(
+                Map.of("unitPriceFen", "1350"),
+                Map.of("unitPriceFen", 1350.5),
+                Map.of("quota", "12"),
+                Map.of("serviceDate", List.of(2032, 2, 29)),
+                Map.of("serviceDate", "2032-02-29T00:00:00Z"),
+                Map.of("serviceDate", "2031-02-29"),
+                Map.of("serviceDate", " 2032-02-29 "));
+        for (var fields : invalidFields) {
+            var body = new HashMap<>(valid);
+            body.putAll(fields);
+            expectError(admin.post(path, body), 400, "INVALID_INPUT");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM menu_item WHERE stall_id = ?", Integer.class, stall))
+                    .isZero();
+        }
+
+        var item = data(admin.post(path, valid));
+        assertThat(item.path("serviceDate").asText()).isEqualTo("2032-02-29");
+        assertThat(item.path("unitPriceFen").asLong()).isEqualTo(1350);
+        assertThat(jdbc.queryForObject("SELECT unit_price_fen FROM menu_item WHERE id = ?", Long.class, id(item)))
+                .isEqualTo(1350L);
+    }
+
+    @Test
+    void menuUpdateRejectsNonIntegerPricesWithoutChangingPriceOrVersion() {
+        String stall = createStall(createCanteen(true), true);
+        String items = staffPath(stall, "/menu-items");
+        var original = data(admin.post(items, menu(createMenuVariant(stall), "2032-02-29", 1200, true)));
+        String itemId = id(original);
+        for (Object price : List.of("1350", 1350.5)) {
+            var update = new HashMap<>(editMenu(1350, 12, true, 0));
+            update.put("unitPriceFen", price);
+            expectError(admin.put(items + "/" + itemId, update), 400, "INVALID_INPUT");
+            assertThat(data(admin.get("/menu-items/" + itemId))).isEqualTo(original);
+        }
+        var updated = data(admin.put(items + "/" + itemId, editMenu(1350, 12, true, 0)));
+        assertThat(updated.path("unitPriceFen").asLong()).isEqualTo(1350);
+        assertThat(updated.path("version").asLong()).isEqualTo(1);
+    }
+
+    @Test
     void migrationAndGeneratedDocumentationAreReady() {
         flyway.validate();
         assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).contains("1", "2");
@@ -271,6 +337,12 @@ class M1IntegrationTest {
     private String createStall(String canteen, boolean enabled) {
         return id(data(admin.post("/admin/canteens/" + canteen + "/stalls",
                 Map.of("name", "面食档口", "pickupLocation", "二楼", "enabled", enabled))));
+    }
+
+    private String createMenuVariant(String stall) {
+        String station = id(data(admin.post(staffPath(stall, "/stations"), named("炒制", true))));
+        var created = data(admin.post(staffPath(stall, "/dishes"), dish("米饭", List.of(variant(station, true)))));
+        return id(created.path("variants").get(0));
     }
 
     private Map<String, Object> createAccount(String name, String role, List<String> stalls) {

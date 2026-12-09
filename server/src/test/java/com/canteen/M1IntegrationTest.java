@@ -4,7 +4,10 @@ import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -22,6 +25,7 @@ import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.test.context.ActiveProfiles;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 @ActiveProfiles("test")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -55,6 +59,9 @@ class M1IntegrationTest {
         String name = loginName();
         var student = data(admin.post("/admin/accounts", createAccount(name, "STUDENT", List.of())));
         String id = id(student);
+        assertThat(student.path("version").asLong(-1)).isZero();
+        ObjectNode sessionAccount = student.deepCopy();
+        sessionAccount.remove("version");
         assertThat(student.path("stallIds").isEmpty()).isTrue();
         var saved = jdbc.queryForObject("SELECT password_hash FROM account WHERE id = ?", String.class, id);
         assertThat(saved).startsWith("$2").isNotEqualTo(password);
@@ -71,10 +78,10 @@ class M1IntegrationTest {
         expectError(anonymous.get("/auth/me"), 401, "LOGIN_REQUIRED");
         String oldCookie = anonymous.cookie;
         assertThat(data(anonymous.post("/auth/login", Map.of("loginName", name, "password", password))))
-                .isEqualTo(student);
+                .isEqualTo(sessionAccount);
         assertThat(anonymous.cookie).isNotEqualTo(oldCookie);
         assertThat(sessions.findByPrincipalName(id)).hasSize(1);
-        assertThat(data(anonymous.get("/auth/me"))).isEqualTo(student);
+        assertThat(data(anonymous.get("/auth/me"))).isEqualTo(sessionAccount);
         expectError(anonymous.get("/admin/accounts"), 403, "SCOPE_DENIED");
         expectError(anonymous.post("/auth/logout", null), 403, "SCOPE_DENIED");
 
@@ -122,26 +129,134 @@ class M1IntegrationTest {
         expectError(first.post(staffPath(secondStall, "/stations"), named("越权", true)), 403, "SCOPE_DENIED");
         expectError(first.get("/admin/canteens"), 403, "SCOPE_DENIED");
 
-        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall, secondStall))));
+        var expanded = data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall, secondStall), 0)));
+        assertThat(expanded.path("version").asLong(-1)).isEqualTo(1);
+        assertThat(sessionRevision(account)).isZero();
         assertThat(data(first.get("/auth/me")).path("stallIds").size()).isEqualTo(2);
         assertThat(data(first.get(staffPath(secondStall, "/dishes"))).isEmpty()).isTrue();
 
-        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall))));
-        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall, secondStall))));
+        var reduced = data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall), 1)));
+        assertThat(reduced.path("version").asLong(-1)).isEqualTo(2);
+        assertThat(sessionRevision(account)).isEqualTo(1);
+        expectError(admin.put(accountPath, updateAccount("STAFF", false, List.of(secondStall), 1)),
+                409, "VERSION_CONFLICT");
+        assertThat(adminAccount(admin, account)).isEqualTo(reduced);
+        assertThat(sessionRevision(account)).isEqualTo(1);
+        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall, secondStall), 2)));
         expectError(first.get("/auth/me"), 401, "LOGIN_REQUIRED");
         expectError(second.get("/auth/me"), 401, "LOGIN_REQUIRED");
         assertThat(sessions.findByPrincipalName(account)).isEmpty();
 
         var changedRole = login(name);
-        data(admin.put(accountPath, updateAccount("STUDENT", true, List.of())));
+        var changed = data(admin.put(accountPath, updateAccount("STUDENT", true, List.of(), 3)));
+        assertThat(changed.path("version").asLong(-1)).isEqualTo(4);
+        assertThat(sessionRevision(account)).isEqualTo(2);
         expectError(changedRole.get("/auth/me"), 401, "LOGIN_REQUIRED");
         var disabled = login(name);
         assertThat(data(disabled.get("/auth/me")).path("role").asText()).isEqualTo("STUDENT");
-        data(admin.put(accountPath, updateAccount("STUDENT", false, List.of())));
+        var disabledAccount = data(admin.put(accountPath, updateAccount("STUDENT", false, List.of(), 4)));
+        assertThat(disabledAccount.path("version").asLong(-1)).isEqualTo(5);
+        assertThat(disabledAccount.path("enabled").asBoolean()).isFalse();
+        assertThat(sessionRevision(account)).isEqualTo(3);
         expectError(disabled.get("/auth/me"), 401, "LOGIN_REQUIRED");
         var reLogin = new Browser();
         reLogin.refreshCsrf();
         expectError(reLogin.post("/auth/login", Map.of("loginName", name, "password", password)), 401, "LOGIN_REQUIRED");
+    }
+
+    @Test
+    void accountPutRequiresNonnegativeIntegerVersionAndEverySuccessIncrementsIt() {
+        var created = data(admin.post("/admin/accounts", createAccount(loginName(), "STUDENT", List.of())));
+        String accountId = id(created);
+        String path = "/admin/accounts/" + accountId;
+        assertThat(created.path("version").asLong(-1)).isZero();
+        assertThat(adminAccount(admin, accountId)).isEqualTo(created);
+
+        var missing = new HashMap<>(updateAccount("STUDENT", true, List.of(), 0));
+        missing.remove("version");
+        expectError(admin.put(path, missing), 400, "INVALID_INPUT");
+        for (Object invalidVersion : List.of(-1, "0", 0.5, true)) {
+            var invalid = new HashMap<>(updateAccount("STUDENT", true, List.of(), 0));
+            invalid.put("version", invalidVersion);
+            expectError(admin.put(path, invalid), 400, "INVALID_INPUT");
+        }
+        assertThat(adminAccount(admin, accountId)).isEqualTo(created);
+
+        var unchangedFields = updateAccount("STUDENT", true, List.of(), 0);
+        var updated = data(admin.put(path, unchangedFields));
+        assertThat(updated.path("version").asLong(-1)).isEqualTo(1);
+        expectError(admin.put(path, unchangedFields), 409, "VERSION_CONFLICT");
+        assertThat(adminAccount(admin, accountId)).isEqualTo(updated);
+        assertThat(sessionRevision(accountId)).isZero();
+        expectError(admin.put("/admin/accounts/" + Long.MAX_VALUE, unchangedFields), 404, "NOT_FOUND");
+    }
+
+    @Test
+    void failedGrantReplacementRollsBackAccountFieldsAndPreservesExistingGrants() {
+        String stall = createStall(createCanteen(true), true);
+        String missingStall = Long.toString(Long.MAX_VALUE);
+        var staff = data(admin.post("/admin/accounts", createAccount(loginName(), "STAFF", List.of(stall))));
+        String staffId = id(staff);
+        expectError(admin.put("/admin/accounts/" + staffId, updateAccount("STAFF", false, List.of(missingStall), 0)),
+                400, "INVALID_INPUT");
+        assertThat(adminAccount(admin, staffId)).isEqualTo(staff);
+        assertThat(sessionRevision(staffId)).isZero();
+
+        var student = data(admin.post("/admin/accounts", createAccount(loginName(), "STUDENT", List.of())));
+        String studentId = id(student);
+        expectError(admin.put("/admin/accounts/" + studentId, updateAccount("STAFF", false, List.of(missingStall), 0)),
+                400, "INVALID_INPUT");
+        assertThat(adminAccount(admin, studentId)).isEqualTo(student);
+        assertThat(sessionRevision(studentId)).isZero();
+    }
+
+    @Test
+    void concurrentAccountPutsFromIndependentAdminSessionsAcceptOnlyOneVersion() throws Exception {
+        String secondAdminName = loginName();
+        data(admin.post("/admin/accounts", createAccount(secondAdminName, "ADMIN", List.of())));
+        var secondAdmin = login(secondAdminName);
+        assertThat(secondAdmin.cookie).isNotEqualTo(admin.cookie);
+
+        String canteen = createCanteen(true);
+        String firstStall = createStall(canteen, true);
+        String secondStall = createStall(canteen, true);
+        String target = id(data(admin.post("/admin/accounts",
+                createAccount(loginName(), "STAFF", List.of(firstStall, secondStall)))));
+        long firstVersion = adminAccount(admin, target).path("version").asLong(-1);
+        long secondVersion = adminAccount(secondAdmin, target).path("version").asLong(-1);
+        assertThat(firstVersion).isZero().isEqualTo(secondVersion);
+
+        String path = "/admin/accounts/" + target;
+        var firstUpdate = updateAccount("STUDENT", false, List.of(), firstVersion);
+        var secondUpdate = updateAccount("STAFF", true, List.of(secondStall), secondVersion);
+        var start = new CyclicBarrier(2);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> {
+                start.await(10, SECONDS);
+                return admin.put(path, firstUpdate);
+            });
+            var second = executor.submit(() -> {
+                start.await(10, SECONDS);
+                return secondAdmin.put(path, secondUpdate);
+            });
+            var firstResponse = first.get(20, SECONDS);
+            var secondResponse = second.get(20, SECONDS);
+            assertThat(List.of(firstResponse.getStatusCode().value(), secondResponse.getStatusCode().value()))
+                    .containsExactlyInAnyOrder(200, 409);
+            boolean firstWon = firstResponse.getStatusCode().is2xxSuccessful();
+            var winner = data(firstWon ? firstResponse : secondResponse);
+            expectError(firstWon ? secondResponse : firstResponse, 409, "VERSION_CONFLICT");
+            assertThat(winner.path("version").asLong(-1)).isEqualTo(firstVersion + 1);
+            assertThat(winner.path("role").asText()).isEqualTo(firstWon ? "STUDENT" : "STAFF");
+            assertThat(winner.path("enabled").asBoolean()).isEqualTo(!firstWon);
+            var expectedStalls = firstWon ? List.<String>of() : List.of(secondStall);
+            assertThat(winner.path("stallIds")).extracting(JsonNode::asText).containsExactlyElementsOf(expectedStalls);
+            assertThat(adminAccount(admin, target)).isEqualTo(winner);
+            assertThat(sessionRevision(target)).isEqualTo(1);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
@@ -304,8 +419,9 @@ class M1IntegrationTest {
     @Test
     void migrationAndGeneratedDocumentationAreReady() {
         flyway.validate();
-        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).contains("1", "2");
-        var api = http.getForObject("/v3/api-docs", JsonNode.class).path("paths");
+        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).contains("1", "2", "3");
+        var generated = http.getForObject("/v3/api-docs", JsonNode.class);
+        var api = generated.path("paths");
         var contract = http.getForObject("/openapi/openapi-v0.2.0.json", JsonNode.class).path("paths");
         assertThat(api.size()).isEqualTo(21);
         assertThat(api.properties().stream().mapToInt(entry -> entry.getValue().size()).sum()).isEqualTo(27);
@@ -320,6 +436,17 @@ class M1IntegrationTest {
                                         && parameter.path("required").asBoolean());
                     }
                 }));
+        var updateRef = api.path("/api/v1/admin/accounts/{accountId}")
+                .at("/put/requestBody/content/application~1json/schema/$ref").asText();
+        assertThat(updateRef).startsWith("#/components/schemas/");
+        var updateSchema = generated.at(updateRef.substring(1));
+        assertThat(updateSchema.path("required")).extracting(JsonNode::asText).contains("version");
+        assertThat(updateSchema.at("/properties/version/type").asText()).isEqualTo("integer");
+        assertThat(updateSchema.at("/properties/version/format").asText()).isEqualTo("int64");
+        assertThat(updateSchema.at("/properties/version/minimum").asLong(-1)).isZero();
+        var adminSchema = generated.at("/components/schemas/AdminAccount");
+        assertThat(adminSchema.path("required")).extracting(JsonNode::asText).contains("version");
+        assertThat(adminSchema.at("/properties/version/format").asText()).isEqualTo("int64");
     }
 
     private Browser login(String name) {
@@ -349,8 +476,21 @@ class M1IntegrationTest {
         return Map.of("loginName", name, "role", role, "initialPassword", password, "stallIds", stalls);
     }
 
-    private static Map<String, Object> updateAccount(String role, boolean enabled, List<String> stalls) {
-        return Map.of("role", role, "enabled", enabled, "stallIds", stalls);
+    private static Map<String, Object> updateAccount(String role, boolean enabled, List<String> stalls, long version) {
+        return Map.of("role", role, "enabled", enabled, "stallIds", stalls, "version", version);
+    }
+
+    private JsonNode adminAccount(Browser browser, String id) {
+        for (var account : data(browser.get("/admin/accounts?pageSize=100")).path("records")) {
+            if (id(account).equals(id)) {
+                return account;
+            }
+        }
+        throw new AssertionError("账号未出现在管理员列表中 " + id);
+    }
+
+    private long sessionRevision(String id) {
+        return jdbc.queryForObject("SELECT session_revision FROM account WHERE id = ?", Long.class, id);
     }
 
     private static Map<String, Object> named(String name, boolean enabled) {

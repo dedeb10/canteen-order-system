@@ -5,7 +5,7 @@ import com.canteen.common.PageResult;
 import com.canteen.common.Result;
 import com.canteen.dto.AccountDTO;
 import com.canteen.service.AccountService;
-import com.canteen.vo.AccountVO;
+import com.canteen.vo.AdminAccountVO;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
@@ -30,20 +30,20 @@ public class AdminAccountController {
 
     @Operation(operationId = "accounts")
     @GetMapping
-    public Result<PageResult<AccountVO>> list(@RequestParam(defaultValue = "1") @Min(1) int page,
-                                             @RequestParam(defaultValue = "20") @Min(1) @Max(100) int pageSize) {
+    public Result<PageResult<AdminAccountVO>> list(@RequestParam(defaultValue = "1") @Min(1) int page,
+                                                  @RequestParam(defaultValue = "20") @Min(1) @Max(100) int pageSize) {
         return Result.success(accounts.list(page, pageSize));
     }
 
     @Operation(operationId = "createAccount")
     @PostMapping
-    public Result<AccountVO> create(@RequestBody @Valid AccountDTO.Create input) {
+    public Result<AdminAccountVO> create(@RequestBody @Valid AccountDTO.Create input) {
         return Result.success(accounts.create(input));
     }
 
     @Operation(operationId = "updateAccount")
     @PutMapping("/{accountId}")
-    public Result<AccountVO> update(@PathVariable String accountId, @RequestBody @Valid AccountDTO.Update input) {
+    public Result<AdminAccountVO> update(@PathVariable String accountId, @RequestBody @Valid AccountDTO.Update input) {
         return Result.success(accounts.update(Ids.parse(accountId), input));
     }
 }

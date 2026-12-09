@@ -11,7 +11,7 @@ import org.apache.ibatis.annotations.Update;
 
 @Mapper
 public interface AccountMapper {
-    String ACCOUNT_COLUMNS = "id, login_name, role, enabled, session_revision";
+    String ACCOUNT_COLUMNS = "id, login_name, role, enabled, session_revision, version";
 
     @Select("SELECT " + ACCOUNT_COLUMNS + " FROM account WHERE id = #{id}")
     Account find(long id);
@@ -40,10 +40,11 @@ public interface AccountMapper {
     long lastInsertedId();
 
     @Update("""
-            UPDATE account SET role = #{role}, enabled = #{enabled}, session_revision = #{revision}
-            WHERE id = #{id}
+            UPDATE account SET role = #{role}, enabled = #{enabled}, session_revision = #{revision},
+                version = version + 1
+            WHERE id = #{id} AND version = #{expectedVersion}
             """)
-    void update(long id, Role role, boolean enabled, long revision);
+    int update(long id, Role role, boolean enabled, long revision, long expectedVersion);
 
     @Delete("DELETE FROM staff_stall WHERE account_id = #{accountId}")
     void clearStalls(long accountId);

@@ -14,10 +14,12 @@ import com.canteen.entity.Account.Role;
 import com.canteen.exception.ApiException;
 import com.canteen.mapper.AccountMapper;
 import com.canteen.vo.AccountVO;
+import com.canteen.vo.AdminAccountVO;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -58,8 +60,8 @@ public class AccountService {
         return view(account, accounts.stalls(account.id()));
     }
 
-    @Transactional(readOnly = true)
-    public PageResult<AccountVO> list(int page, int size) {
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PageResult<AdminAccountVO> list(int page, int size) {
         long total = accounts.count();
         var rows = accounts.page(size, (page - 1L) * size);
         if (rows.isEmpty()) {
@@ -70,11 +72,11 @@ public class AccountService {
             grants.computeIfAbsent(grant.accountId(), id -> new ArrayList<>()).add(grant.stallId());
         }
         return new PageResult<>(total, rows.stream()
-                .map(row -> view(row, grants.getOrDefault(row.id(), List.of()))).toList());
+                .map(row -> adminView(row, grants.getOrDefault(row.id(), List.of()))).toList());
     }
 
     @Transactional
-    public AccountVO create(AccountDTO.Create input) {
+    public AdminAccountVO create(AccountDTO.Create input) {
         var stallIds = checkedStalls(input.role(), input.stallIds());
         checkPassword(input.initialPassword());
         try {
@@ -84,24 +86,30 @@ public class AccountService {
         }
         long id = accounts.lastInsertedId();
         replaceStalls(id, stallIds);
-        return view(accounts.find(id), stallIds);
+        return adminView(accounts.find(id), stallIds);
     }
 
     @Transactional
-    public AccountVO update(long id, AccountDTO.Update input) {
-        var stallIds = checkedStalls(input.role(), input.stallIds());
+    public AdminAccountVO update(long id, AccountDTO.Update input) {
         var before = accounts.lock(id);
         if (before == null) {
             throw ApiException.notFound();
         }
+        if (before.version() != input.version()) {
+            throw ApiException.versionConflict();
+        }
+        var stallIds = checkedStalls(input.role(), input.stallIds());
         var oldStalls = accounts.stalls(id);
         // 和权限变更同事务提交，使变更前的所有会话立即无法通过鉴权。
         boolean revoke = !input.enabled() || input.role() != before.role() || !stallIds.containsAll(oldStalls);
-        accounts.update(id, input.role(), input.enabled(), before.sessionRevision() + (revoke ? 1 : 0));
+        long revision = before.sessionRevision() + (revoke ? 1 : 0);
+        if (accounts.update(id, input.role(), input.enabled(), revision, input.version()) != 1) {
+            throw ApiException.versionConflict();
+        }
         if (!stallIds.equals(oldStalls)) {
             replaceStalls(id, stallIds);
         }
-        return view(accounts.find(id), stallIds);
+        return adminView(accounts.find(id), stallIds);
     }
 
     private void replaceStalls(long id, List<Long> stallIds) {
@@ -135,6 +143,11 @@ public class AccountService {
     private static AccountVO view(Account account, List<Long> stalls) {
         return new AccountVO(Long.toString(account.id()), account.loginName(), account.role(),
                 stalls.stream().map(String::valueOf).toList(), account.enabled());
+    }
+
+    private static AdminAccountVO adminView(Account account, List<Long> stalls) {
+        return new AdminAccountVO(Long.toString(account.id()), account.loginName(), account.role(),
+                stalls.stream().map(String::valueOf).toList(), account.enabled(), account.version());
     }
 
     public record LoginAccount(SessionIdentity identity, AccountVO account) {}

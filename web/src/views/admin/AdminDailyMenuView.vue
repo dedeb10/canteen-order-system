@@ -22,6 +22,7 @@ const feedback = ref<{ type: 'success' | 'warning' | 'error'; text: string } | n
 
 const editDialog = ref(false)
 const editingItem = ref<MenuItem | null>(null)
+const editSessionStale = ref(false)
 const editForm = reactive({ priceYuan: 12, quota: 50, onSale: true })
 
 const addDialog = ref(false)
@@ -65,11 +66,11 @@ function formatErr(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback
 }
 
-async function loadData(preserveFeedback = false) {
+async function loadData(preserveFeedback = false): Promise<{ ok: boolean; errorText?: string }> {
   if (!selectedStallId.value) {
     menuItems.value = []
     stallDishes.value = []
-    return
+    return { ok: true }
   }
   loading.value = true
   try {
@@ -79,10 +80,13 @@ async function loadData(preserveFeedback = false) {
     ])
     menuItems.value = items
     stallDishes.value = dishes
+    return { ok: true }
   } catch (err) {
+    const errorText = formatErr(err, '加载每日菜单失败')
     if (!preserveFeedback) {
-      feedback.value = { type: 'error', text: formatErr(err, '加载每日菜单失败') }
+      feedback.value = { type: 'error', text: errorText }
     }
+    return { ok: false, errorText }
   } finally {
     loading.value = false
   }
@@ -98,7 +102,8 @@ function openAddDialog() {
 }
 
 function openEdit(row: MenuItem) {
-  editingItem.value = row
+  editingItem.value = { ...row }
+  editSessionStale.value = false
   editForm.priceYuan = Number((row.unitPriceFen / 100).toFixed(2))
   editForm.quota = row.quota
   editForm.onSale = row.onSale
@@ -106,8 +111,15 @@ function openEdit(row: MenuItem) {
   editDialog.value = true
 }
 
+function closeEditDialog() {
+  editDialog.value = false
+  editingItem.value = null
+  editSessionStale.value = false
+  formError.value = ''
+}
+
 async function handleUpdate() {
-  if (!editingItem.value) return
+  if (!editDialog.value || !editingItem.value || editSessionStale.value || saving.value) return
   if (editForm.priceYuan <= 0) {
     formError.value = '售价必须大于 0 元'
     return
@@ -118,6 +130,7 @@ async function handleUpdate() {
   }
 
   const targetId = editingItem.value.id
+  const targetVersion = editingItem.value.version
   const targetLabel = `${editingItem.value.name}（${editingItem.value.specLabel}）`
 
   saving.value = true
@@ -128,22 +141,33 @@ async function handleUpdate() {
       unitPriceFen: Math.round(editForm.priceYuan * 100),
       quota: editForm.quota,
       onSale: editForm.onSale,
-      version: editingItem.value.version,
+      version: targetVersion,
     })
     editDialog.value = false
+    editingItem.value = null
+    editSessionStale.value = false
     feedback.value = {
       type: 'success',
       text: `已更新「${targetLabel}」的售价、配额与启停状态`,
     }
     await loadData(true)
   } catch (err) {
-    formError.value = formatErr(err, '更新菜单项失败')
     if (err instanceof ApiError && err.httpStatus === 409) {
-      await loadData(true)
-      const refreshed = menuItems.value.find((m) => m.id === targetId)
-      if (refreshed) {
-        editingItem.value = refreshed
-      }
+      // 收到 409 冲突立即使当前旧编辑会话失效，严禁将新 version 填回旧表单再次提交
+      editSessionStale.value = true
+      const conflictPrefix =
+        err.reason === 'VERSION_CONFLICT'
+          ? `版本冲突（409 VERSION_CONFLICT）：「${targetLabel}」已被其他管理员修改，当前编辑会话已失效。`
+          : `状态冲突（409 STATE_CHANGED）：${err.message || '菜单项状态或占用数已变化'}，当前编辑会话已失效。`
+
+      const refreshResult = await loadData(true)
+      const message = refreshResult.ok
+        ? `${conflictPrefix}已刷新最新菜单列表，请关闭窗口后从最新列表重新打开编辑。`
+        : `${conflictPrefix}刷新最新菜单失败（${refreshResult.errorText || '网络异常'}），请关闭窗口并手动刷新列表后再重新打开编辑。`
+      formError.value = message
+      feedback.value = { type: 'error', text: message }
+    } else {
+      formError.value = formatErr(err, '更新菜单项失败')
     }
   } finally {
     saving.value = false
@@ -381,26 +405,53 @@ onMounted(async () => {
     </div>
 
     <!-- 调价/调额弹窗 -->
-    <el-dialog v-model="editDialog" title="调整每日菜单项售价与配额" width="440px">
+    <el-dialog v-model="editDialog" title="调整每日菜单项售价与配额" width="440px" @closed="closeEditDialog">
       <el-form v-if="editingItem" label-position="top">
         <el-form-item label="菜单项">
           <strong>{{ editingItem.name }}（{{ editingItem.specLabel }}）</strong>
-          <span class="ver-note tabular-nums">当前版本 v{{ editingItem.version }}</span>
+          <span class="ver-note tabular-nums">打开时版本 v{{ editingItem.version }}</span>
         </el-form-item>
         <el-form-item label="售价（元，提交时自动换算整型分）">
-          <el-input-number v-model="editForm.priceYuan" :min="0.5" :step="0.5" :precision="2" style="width: 100%" />
+          <el-input-number
+            v-model="editForm.priceYuan"
+            :min="0.5"
+            :step="0.5"
+            :precision="2"
+            :disabled="editSessionStale"
+            style="width: 100%"
+          />
         </el-form-item>
         <el-form-item :label="`当日总配额（不得低于当前已占 ${editingItem.occupied} 份）`">
-          <el-input-number v-model="editForm.quota" :min="editingItem.occupied" :max="500" style="width: 100%" />
+          <el-input-number
+            v-model="editForm.quota"
+            :min="editingItem.occupied"
+            :max="500"
+            :disabled="editSessionStale"
+            style="width: 100%"
+          />
         </el-form-item>
         <el-form-item label="销售状态">
-          <el-switch v-model="editForm.onSale" active-text="启售中" inactive-text="已停售" />
+          <el-switch
+            v-model="editForm.onSale"
+            :disabled="editSessionStale"
+            active-text="启售中"
+            inactive-text="已停售"
+          />
         </el-form-item>
         <el-alert v-if="formError" :title="formError" type="error" show-icon :closable="false" />
       </el-form>
       <template #footer>
-        <el-button @click="editDialog = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="handleUpdate">保存更改</el-button>
+        <el-button @click="closeEditDialog">
+          {{ editSessionStale ? '关闭并重新选择' : '取消' }}
+        </el-button>
+        <el-button
+          type="primary"
+          :loading="saving"
+          :disabled="editSessionStale"
+          @click="handleUpdate"
+        >
+          保存更改
+        </el-button>
       </template>
     </el-dialog>
 

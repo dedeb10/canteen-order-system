@@ -500,5 +500,219 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
       expect(http.defaults.withCredentials).toBe(true)
       wrapper.unmount()
     })
+
+    it('invalidates stale edit session on 409 VERSION_CONFLICT in handleUpdate, blocks second PUT, refreshes menu, and initializes reopened edit with latest server values', async () => {
+      await authApi.login('staff01', '123456')
+
+      const pinia = createPinia()
+      const router = createAppRouter({ history: createMemoryHistory(), pinia })
+      await router.push('/admin/daily-menu')
+      await router.isReady()
+      const wrapper = mount(AdminDailyMenuView, { global: { plugins: [pinia, router] } })
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        menuItems: Array<{
+          id: string
+          name: string
+          unitPriceFen: number
+          quota: number
+          onSale: boolean
+          version: number
+        }>
+        editDialog: boolean
+        editingItem: {
+          id: string
+          unitPriceFen: number
+          quota: number
+          onSale: boolean
+          version: number
+        } | null
+        editSessionStale: boolean
+        editForm: { priceYuan: number; quota: number; onSale: boolean }
+        handleUpdate: () => Promise<void>
+      }
+
+      const findEditButtonForItem81 = () => {
+        const row = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('原味蛋炒饭'))
+        expect(row).toBeDefined()
+        const btn = row!.findAll('button').find((b) => b.text().includes('调价/调额'))
+        expect(btn).toBeDefined()
+        return btn!
+      }
+      const findDialogButton = (label: string) => {
+        const btn = wrapper.findAll('.el-dialog button').find((b) => b.text().includes(label))
+        expect(btn).toBeDefined()
+        return btn!
+      }
+
+      // 1-2. 打开菜单项 81 编辑窗口，记录原售价、配额、启售状态与 version
+      const original = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+      await findEditButtonForItem81().trigger('click')
+      await flushPromises()
+
+      expect(vm.editDialog).toBe(true)
+      expect(vm.editSessionStale).toBe(false)
+      expect(vm.editingItem?.id).toBe('81')
+      expect(vm.editingItem?.version).toBe(original.version)
+      expect(vm.editForm.priceYuan).toBe(Number((original.unitPriceFen / 100).toFixed(2)))
+      expect(vm.editForm.quota).toBe(original.quota)
+      expect(vm.editForm.onSale).toBe(original.onSale)
+
+      // 3-4. 模拟另一管理员并发修改该菜单项并成功更新，version 增加
+      const concurrentUpdated = await adminApi.updateMenuItem('7', '81', {
+        unitPriceFen: 1550,
+        quota: 80,
+        onSale: false,
+        version: original.version,
+      })
+      expect(concurrentUpdated.version).toBe(original.version + 1)
+      expect(concurrentUpdated.unitPriceFen).toBe(1550)
+      expect(concurrentUpdated.quota).toBe(80)
+      expect(concurrentUpdated.onSale).toBe(false)
+
+      // 仅监听当前用户提交后的请求次数
+      const updateSpy = vi.spyOn(adminApi, 'updateMenuItem')
+      const listMenuSpy = vi.spyOn(adminApi, 'listMenuItems')
+
+      // 5-6. 当前用户在旧编辑表单中改动售价并提交，Mock 返回 409 VERSION_CONFLICT
+      vm.editForm.priceYuan = 13.5
+      await findDialogButton('保存更改').trigger('click')
+      await flushPromises()
+
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(updateSpy).toHaveBeenLastCalledWith('7', '81', {
+        unitPriceFen: 1350,
+        quota: original.quota,
+        onSale: original.onSale,
+        version: original.version,
+      })
+      await expect(updateSpy.mock.results[0].value).rejects.toMatchObject({
+        httpStatus: 409,
+        reason: 'VERSION_CONFLICT',
+      })
+
+      // 7. 前端已刷新最新菜单列表
+      expect(listMenuSpy).toHaveBeenCalled()
+      const refreshedRow = vm.menuItems.find((m) => m.id === '81')!
+      expect(refreshedRow.unitPriceFen).toBe(1550)
+      expect(refreshedRow.quota).toBe(80)
+      expect(refreshedRow.onSale).toBe(false)
+      expect(refreshedRow.version).toBe(original.version + 1)
+
+      // 8. 旧编辑会话立即失效，且旧快照 version 未被偷偷替换
+      expect(vm.editSessionStale).toBe(true)
+      expect(vm.editingItem?.version).toBe(original.version)
+      expect(findDialogButton('保存更改').attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('409 VERSION_CONFLICT')
+      expect(wrapper.text()).toContain('已被其他管理员修改')
+      expect(wrapper.text()).toContain('重新打开编辑')
+      expect(wrapper.text()).not.toContain('已更新「')
+
+      // 9. 再次点击保存或直接触发 handleUpdate，确认不会发出第二次 PUT
+      await findDialogButton('保存更改').trigger('click')
+      await vm.handleUpdate()
+      await flushPromises()
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+
+      // 10. 关闭旧窗口并从最新列表重新打开编辑，确认表单回显最新服务端值与新 version
+      await findDialogButton('关闭并重新选择').trigger('click')
+      await flushPromises()
+      expect(vm.editDialog).toBe(false)
+
+      await findEditButtonForItem81().trigger('click')
+      await flushPromises()
+      expect(vm.editDialog).toBe(true)
+      expect(vm.editSessionStale).toBe(false)
+      expect(vm.editingItem?.version).toBe(original.version + 1)
+      expect(vm.editForm.priceYuan).toBe(15.5)
+      expect(vm.editForm.quota).toBe(80)
+      expect(vm.editForm.onSale).toBe(false)
+      expect(wrapper.find('.el-dialog').text()).toContain(`打开时版本 v${original.version + 1}`)
+      expect(findDialogButton('保存更改').attributes('disabled')).toBeUndefined()
+
+      // 11. 重新打开后仅修改配额一个字段，售价与启售状态必须保留服务端最新值
+      vm.editForm.quota = 90
+      await findDialogButton('保存更改').trigger('click')
+      await flushPromises()
+
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      expect(updateSpy).toHaveBeenLastCalledWith('7', '81', {
+        unitPriceFen: 1550,
+        quota: 90,
+        onSale: false,
+        version: original.version + 1,
+      })
+
+      const finalItem = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+      expect(finalItem.unitPriceFen).toBe(1550)
+      expect(finalItem.quota).toBe(90)
+      expect(finalItem.onSale).toBe(false)
+      expect(finalItem.version).toBe(original.version + 2)
+
+      wrapper.unmount()
+    })
+
+    it('reports refresh failure and keeps stale edit session unsubmittable when reload fails after 409', async () => {
+      await authApi.login('staff01', '123456')
+
+      const pinia = createPinia()
+      const router = createAppRouter({ history: createMemoryHistory(), pinia })
+      await router.push('/admin/daily-menu')
+      await router.isReady()
+      const wrapper = mount(AdminDailyMenuView, { global: { plugins: [pinia, router] } })
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        editingItem: { id: string; version: number } | null
+        editSessionStale: boolean
+        editForm: { priceYuan: number; quota: number; onSale: boolean }
+        handleUpdate: () => Promise<void>
+      }
+
+      const original = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+      const row = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('原味蛋炒饭'))!
+      await row.findAll('button').find((b) => b.text().includes('调价/调额'))!.trigger('click')
+      await flushPromises()
+
+      // 另一管理员先修改成功
+      await adminApi.updateMenuItem('7', '81', {
+        unitPriceFen: 1600,
+        quota: 75,
+        onSale: false,
+        version: original.version,
+      })
+
+      const updateSpy = vi.spyOn(adminApi, 'updateMenuItem')
+      vi.spyOn(adminApi, 'listMenuItems').mockRejectedValueOnce(new Error('模拟网络断开'))
+
+      // 提交旧表单 -> 409 后自动刷新失败
+      vm.editForm.priceYuan = 14
+      const saveBtn = wrapper.findAll('.el-dialog button').find((b) => b.text().includes('保存更改'))!
+      await saveBtn.trigger('click')
+      await flushPromises()
+
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(vm.editSessionStale).toBe(true)
+      expect(vm.editingItem?.version).toBe(original.version)
+      expect(saveBtn.attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('刷新最新菜单失败')
+      expect(wrapper.text()).toContain('模拟网络断开')
+
+      // 刷新失败后旧编辑会话仍不可再次提交 PUT
+      await saveBtn.trigger('click')
+      await vm.handleUpdate()
+      await flushPromises()
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+
+      // 服务端保持另一管理员的最新值，未被覆盖
+      const serverItem = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+      expect(serverItem.unitPriceFen).toBe(1600)
+      expect(serverItem.quota).toBe(75)
+      expect(serverItem.onSale).toBe(false)
+      expect(serverItem.version).toBe(original.version + 1)
+
+      wrapper.unmount()
+    })
   })
 })

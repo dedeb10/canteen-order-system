@@ -1,0 +1,7134 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "高校食堂预订取餐与备餐调度系统 API",
+    "version": "0.3.0",
+    "description": "设计契约。人民币统一以整数“分”计（全链路 DB BIGINT / Java Long / API integer），资源 ID 用字符串，业务时区 Asia/Shanghai，时间带偏移。使用服务端会话（JSESSIONID HttpOnly Cookie）；除渠道回调外，所有非 GET/HEAD 请求（含只读试算 POST）均须提交 X-CSRF-Token。业务成功 code=1，失败 code=0。"
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ],
+  "security": [
+    {
+      "session": []
+    }
+  ],
+  "paths": {
+    "/auth/csrf": {
+      "get": {
+        "tags": [
+          "身份"
+        ],
+        "operationId": "getCsrf",
+        "summary": "领取登录前或登录后的 CSRF token",
+        "description": "领取登录前或登录后的 CSRF token。",
+        "x-roles": [
+          "PUBLIC",
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "token": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "token"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "tags": [
+          "身份"
+        ],
+        "operationId": "login",
+        "summary": "账号登录",
+        "description": "使用登录前取得的 CSRF token。成功后设置会话 Cookie，再取新的 CSRF token。已禁用账号禁止登录。",
+        "x-roles": [
+          "PUBLIC",
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Account"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "loginName": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                },
+                "required": [
+                  "loginName",
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/auth/register": {
+      "post": {
+        "tags": [
+          "身份"
+        ],
+        "operationId": "registerStudent",
+        "summary": "使用学号创建学生本地账号",
+        "description": "允许匿名调用。浏览器须携带领取 CSRF token 时的预登录 JSESSIONID 和对应 X-CSRF-Token。账号采用先注册先占用规则，与管理员建号共用 loginName 唯一约束。并发或重复申请不得覆盖既有账号。成功仅创建账号，不建立登录态，随后调用现有登录接口。",
+        "x-roles": [
+          "PUBLIC"
+        ],
+        "security": [],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "loginName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)[^\\u0000-\\u001F\\u007F-\\u009F]+$",
+                    "description": "按原值保存，区分大小写并保留前导零。与登录一致，最多 128 个 UTF-16 代码单元。拒绝首尾空白和控制字符。未提供学校学号编码规则，注册不验证学籍或学号归属。",
+                    "example": "00202600123"
+                  },
+                  "password": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true,
+                    "minLength": 1,
+                    "maxLength": 72,
+                    "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$",
+                    "description": "与现有 BCrypt 密码校验一致。禁止全空白或含 NUL，服务端按原值校验 UTF-8 编码长度最多 72 字节。"
+                  }
+                },
+                "required": [
+                  "loginName",
+                  "password"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Account"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "role": {
+                              "type": "string",
+                              "enum": [
+                                "STUDENT"
+                              ]
+                            },
+                            "stallIds": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "maxItems": 0
+                            },
+                            "enabled": {
+                              "type": "boolean",
+                              "enum": [
+                                true
+                              ]
+                            }
+                          },
+                          "required": [
+                            "role",
+                            "stallIds",
+                            "enabled"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "400 INVALID_INPUT。字段无效、缺失或包含未声明字段。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "INVALID_INPUT"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 SCOPE_DENIED。缺少或未通过当前 Session 的 CSRF 校验。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "SCOPE_DENIED"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "409 STATE_CHANGED。该 loginName 已存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "STATE_CHANGED"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "tags": [
+          "身份"
+        ],
+        "operationId": "me",
+        "summary": "当前身份与授权档口",
+        "description": "从数据库/共享缓存实时核对当前账号启用状态、角色与授权档口列表。",
+        "x-roles": [
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Account"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "tags": [
+          "身份"
+        ],
+        "operationId": "logout",
+        "summary": "注销会话",
+        "description": "注销当前服务端会话。",
+        "x-roles": [
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "loggedOut": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "loggedOut"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/canteens": {
+      "get": {
+        "tags": [
+          "订餐"
+        ],
+        "operationId": "listCanteens",
+        "summary": "食堂列表",
+        "description": "支持匿名浏览已启用的食堂列表；试算时段、下单与查本人订单时须登录学生账号。",
+        "x-roles": [
+          "PUBLIC",
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Canteen"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/canteens/{canteenId}/stalls": {
+      "get": {
+        "tags": [
+          "订餐"
+        ],
+        "operationId": "listStalls",
+        "summary": "食堂内可用档口",
+        "description": "支持匿名浏览指定已启用食堂内的可用档口。",
+        "x-roles": [
+          "PUBLIC",
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Stall"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "canteenId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/stalls/{stallId}/menu": {
+      "get": {
+        "tags": [
+          "订餐"
+        ],
+        "operationId": "getMenu",
+        "summary": "当日菜单与可售量",
+        "description": "支持匿名浏览档口指定供餐日的菜单与实时可售量。对可公开浏览的档口，只返回已发布菜单的条目。无该日菜单或该日仍是草稿时，返回 200 且 data=[]。已发布的手动停售项仍可显示，availableQty 为 0。",
+        "x-roles": [
+          "PUBLIC",
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/MenuItem"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "keyword",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/menu-items/{menuItemId}": {
+      "get": {
+        "tags": [
+          "订餐"
+        ],
+        "operationId": "getMenuItem",
+        "summary": "每日菜单项详情",
+        "description": "支持匿名查看每日菜单项详情与当前可售量。仅公开已发布菜单的条目，草稿条目返回 404 NOT_FOUND。已发布的手动停售项仍可显示，availableQty 为 0。",
+        "x-roles": [
+          "PUBLIC",
+          "STUDENT",
+          "STAFF",
+          "ADMIN"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/MenuItem"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "menuItemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/student/slot-offers": {
+      "post": {
+        "tags": [
+          "订餐"
+        ],
+        "operationId": "slotOffers",
+        "summary": "按购物车检查可约时段",
+        "description": "只报价、查可行性，不占用资源。虽为只读试算，但因属 POST 请求须携带 X-CSRF-Token。items 中 menuItemId 不可重复，重复返回 400 INVALID_INPUT。只接受已发布且 onSale=true 的菜单项。草稿或已停售条目返回 409 MENU_UNAVAILABLE。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SlotOffer"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "409 MENU_UNAVAILABLE。菜单项尚未发布或已经停售。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "MENU_UNAVAILABLE"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Cart"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/student/orders": {
+      "post": {
+        "tags": [
+          "订单"
+        ],
+        "operationId": "createOrder",
+        "summary": "预留资源并生成待支付订单",
+        "description": "按服务端价格、档口及日期校验购物车；items 中 menuItemId 不可重复（重复返回 400 INVALID_INPUT）。同事务占用菜单、时段和制作时间；若无法安排，返回 409 及可行时段。取餐时段起点为整单预计备齐期限。相同幂等键与相同请求重试返回原订单，相同幂等键换请求内容返回 409 KEY_REUSED。新下单时只接受已发布且 onSale=true 的菜单项，草稿或已停售条目返回 409 MENU_UNAVAILABLE。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Order"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "付款前检查发现库存、时段、工位排程或价格冲突",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": 0,
+                  "msg": "当前时段的炒制工位已排满",
+                  "data": {
+                    "reason": "NO_PLAN",
+                    "alternativeSlotIds": [
+                      "32"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrder"
+              },
+              "example": {
+                "stallId": "7",
+                "slotId": "31",
+                "items": [
+                  {
+                    "menuItemId": "81",
+                    "quantity": 2,
+                    "expectedUnitPriceFen": 1200
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "订单"
+        ],
+        "operationId": "myOrders",
+        "summary": "本人订单记录",
+        "description": "本人订单记录。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "records": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Order"
+                          }
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "records"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "PENDING_PAYMENT",
+                "PENDING_PREP",
+                "PREPARING",
+                "READY",
+                "PICKED_UP",
+                "CANCELLED"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "/student/orders/{orderId}": {
+      "get": {
+        "tags": [
+          "订单"
+        ],
+        "operationId": "getMyOrder",
+        "summary": "本人订单详情、取餐与资金状态",
+        "description": "本人订单详情、取餐与资金状态。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Order"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/student/orders/{orderId}/cancel": {
+      "post": {
+        "tags": [
+          "订单"
+        ],
+        "operationId": "cancelMyOrder",
+        "summary": "取消未开始制作的本人订单",
+        "description": "取消未开始制作的本人订单。若取消导致某计划批次有效份数清零，该批次自动转为 CLOSED 并释放工位区间。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Order"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionCommand"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/student/orders/{orderId}/payments": {
+      "post": {
+        "tags": [
+          "资金"
+        ],
+        "operationId": "createPayment",
+        "summary": "发起支付或切换渠道",
+        "description": "仅允许账期内且可履约的订单。首版面向移动端浏览器，微信统一走 H5 支付（REDIRECT），支付宝走手机网站支付（REDIRECT 或 FORM_HTML），不接入微信 JSAPI。切换渠道时须先核实或关闭未决尝试；若旧尝试仍在渠道待确认中无法安全关闭，返回 409 PAYMENT_PENDING。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/PaymentLaunch"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string",
+                    "enum": [
+                      "WECHAT",
+                      "ALIPAY"
+                    ]
+                  },
+                  "clientEnv": {
+                    "type": "string",
+                    "enum": [
+                      "MOBILE_BROWSER"
+                    ]
+                  }
+                },
+                "required": [
+                  "channel",
+                  "clientEnv"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/student/orders/{orderId}/payments/{paymentId}": {
+      "get": {
+        "tags": [
+          "资金"
+        ],
+        "operationId": "getPayment",
+        "summary": "查询本人支付尝试的已核实状态",
+        "description": "查询本人支付尝试的已核实状态。",
+        "x-roles": [
+          "STUDENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/PaymentAttempt"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "paymentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/staff/stalls/{stallId}/board": {
+      "get": {
+        "tags": [
+          "后厨"
+        ],
+        "operationId": "getBoard",
+        "summary": "本档口看板及工位批次快照",
+        "description": "前台工作台每 3 秒轮询一次，同一看板最多一个在途请求；操作成功或恢复连接后立即拉取。不同档口或筛选参数的过期响应须丢弃。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Board"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "slotId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/staff/stalls/{stallId}/batches/{batchId}/start": {
+      "post": {
+        "tags": [
+          "后厨"
+        ],
+        "operationId": "startBatch",
+        "summary": "按核对后的份数开工",
+        "description": "仅允许对 state=PLANNED、paidQty>0 且 heldQty=0 的批次开工。若批次内仍存在待支付预留（heldQty>0），拒绝开工并返回 409 BATCH_HAS_HELD（请等待预留付款或到期后再开工）；版本已变返回 409 VERSION_CONFLICT。开工后所涉已付款订单进入备餐中（PREPARING），记录批次实际开工时间 startedAt。批次不设手工完工接口，当其关联的全部有效订单均进入 READY 或全部取消清空时由后端自动转为 CLOSED。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Batch"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "批次含待支付预留（BATCH_HAS_HELD）、版本冲突（VERSION_CONFLICT）或状态不可开工（STATE_CHANGED）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": 0,
+                  "msg": "当前批次尚含待支付预留，请待付款完成或预留到期后再开工",
+                  "data": {
+                    "reason": "BATCH_HAS_HELD",
+                    "currentState": "PLANNED"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionCommand"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/orders/{orderId}/ready": {
+      "post": {
+        "tags": [
+          "后厨"
+        ],
+        "operationId": "markReady",
+        "summary": "完成整单配餐",
+        "description": "要求订单处于 PREPARING 且该订单关联的全部有效批次均已处于 STARTED 或 CLOSED，否则返回 409 STATE_CHANGED（禁止在任一工位尚未开工时标为待取餐）。标记 READY 后，若其所涉某批次的全部有效已付款订单均已 READY，后端自动将该批次状态置为 CLOSED。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/KitchenCard"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionCommand"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/pickup/lookup": {
+      "post": {
+        "tags": [
+          "核销"
+        ],
+        "operationId": "lookupPickup",
+        "summary": "手输短码核对待取订单",
+        "description": "仅查本档口，已领取时可返回本档口已领取状态。此操作不核销；因属 POST 请求须携带 X-CSRF-Token。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/PickupMatch"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PickupLookup"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/pickup/confirm": {
+      "post": {
+        "tags": [
+          "核销"
+        ],
+        "operationId": "confirmPickup",
+        "summary": "确认交付并一次性核销",
+        "description": "确认交付并一次性核销。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/PickupMatch"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PickupConfirm"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/orders": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "staffOrders",
+        "summary": "档口订单及后厨历史",
+        "description": "含未支付及已取消订单。普通档口列表不返回学生完整取餐码。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "records": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/StaffOrder"
+                          }
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "records"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "PENDING_PAYMENT",
+                "PENDING_PREP",
+                "PREPARING",
+                "READY",
+                "PICKED_UP",
+                "CANCELLED"
+              ]
+            }
+          },
+          {
+            "name": "orderNo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/staff/stalls/{stallId}/orders/{orderId}": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "staffOrder",
+        "summary": "档口订单详情与资金记录",
+        "description": "不向后台普通明细返回学生的完整取餐码。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/StaffOrder"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/reports/overview": {
+      "get": {
+        "tags": [
+          "统计"
+        ],
+        "operationId": "getOverview",
+        "summary": "预约、交付及实收退款统计",
+        "description": "默认只聚合本人获授权范围。资金按渠道成功及退款成功的日期统计；净收可为负。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Overview"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "startDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "endDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "stallId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      }
+    },
+    "/admin/accounts": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "accounts",
+        "summary": "平台账号列表",
+        "description": "平台账号列表。 每条 records 记录均返回必填 version。记录的 role、enabled、stallIds 和 version 必须来自同一份已提交的账号状态快照。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "records": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/AdminAccount"
+                          }
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "records"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 1,
+                  "msg": "成功",
+                  "data": {
+                    "total": 1,
+                    "records": [
+                      {
+                        "id": "2501",
+                        "loginName": "staff2501",
+                        "role": "STAFF",
+                        "stallIds": [
+                          "7"
+                        ],
+                        "enabled": true,
+                        "version": 0
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createAccount",
+        "summary": "创建学号或工作人员账号",
+        "description": "创建学号或工作人员账号。role 为 STUDENT 或 ADMIN 时 stallIds 必须为空数组，否则返回 400 INVALID_INPUT。 新建账号的响应包含 version，初始值为 0。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/AdminAccount"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "version": {
+                              "type": "integer",
+                              "format": "int64",
+                              "minimum": 0,
+                              "enum": [
+                                0
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 1,
+                  "msg": "成功",
+                  "data": {
+                    "id": "2501",
+                    "loginName": "staff2501",
+                    "role": "STAFF",
+                    "stallIds": [
+                      "7"
+                    ],
+                    "enabled": true,
+                    "version": 0
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "loginName": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "STUDENT",
+                      "STAFF",
+                      "ADMIN"
+                    ]
+                  },
+                  "initialPassword": {
+                    "type": "string",
+                    "format": "password"
+                  },
+                  "stallIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "example": "2501"
+                    }
+                  }
+                },
+                "required": [
+                  "loginName",
+                  "role",
+                  "initialPassword",
+                  "stallIds"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/accounts/{accountId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateAccount",
+        "summary": "维护角色、账号状态与档口归属",
+        "description": "维护角色、账号状态与档口归属。role 为 STUDENT 或 ADMIN 时 stallIds 必须为空数组。当 enabled=false、角色变化或档口归属缩小，须立即失效目标账号的全部服务端会话，且所有接口鉴权均实时核对数据库/共享缓存中的最新 enabled 与 stallIds。 客户端必须提交其读取账号快照时取得的 version。服务端在同一事务中比较版本并更新账号与档口授权。每次 PUT 成功时 version 加 1，响应返回提交后的状态与新版本。版本不一致返回 409 VERSION_CONFLICT，账号数据、档口授权、version 和 session_revision 均不修改。session_revision 继续独立承担会话失效职责。缺少 version、版本为负数或类型不正确时返回 400 INVALID_INPUT。账号不存在仍返回 404 NOT_FOUND。v0.2.0 客户端省略 version 的 PUT 无法直接用于本版本，前后端须协调切换。服务端不得以当前数据库版本填补缺失的 version。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/AdminAccount"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                },
+                "example": {
+                  "code": 1,
+                  "msg": "成功",
+                  "data": {
+                    "id": "2501",
+                    "loginName": "staff2501",
+                    "role": "STAFF",
+                    "stallIds": [
+                      "7",
+                      "8"
+                    ],
+                    "enabled": true,
+                    "version": 1
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "409 VERSION_CONFLICT。提交的账号版本与当前版本不一致。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "VERSION_CONFLICT"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "code": 0,
+                  "msg": "账号状态已被更新，请刷新后重新确认",
+                  "data": {
+                    "reason": "VERSION_CONFLICT"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "accountId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "STUDENT",
+                      "STAFF",
+                      "ADMIN"
+                    ]
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "stallIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "example": "2501"
+                    }
+                  },
+                  "version": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0,
+                    "description": "客户端读取该账号状态快照时取得的版本。"
+                  }
+                },
+                "required": [
+                  "role",
+                  "enabled",
+                  "stallIds",
+                  "version"
+                ]
+              },
+              "example": {
+                "role": "STAFF",
+                "enabled": true,
+                "stallIds": [
+                  "7",
+                  "8"
+                ],
+                "version": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/canteens": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedCanteens",
+        "summary": "查询食堂",
+        "description": "查询食堂。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Canteen"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createCanteens",
+        "summary": "新增食堂",
+        "description": "新增食堂。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Canteen"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/canteens/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateCanteens",
+        "summary": "修改食堂",
+        "description": "检查角色与档口范围。已被订单或计划引用的资源保留历史；改动不得破坏存量承诺。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Canteen"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/canteens/{canteenId}/stalls": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedStalls",
+        "summary": "查询档口",
+        "description": "查询档口。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Stall"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "canteenId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createStalls",
+        "summary": "新增档口",
+        "description": "新增档口。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Stall"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "canteenId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "pickupLocation": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "pickupLocation",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/canteens/{canteenId}/stalls/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateStalls",
+        "summary": "修改档口",
+        "description": "检查角色与档口范围。已被订单或计划引用的资源保留历史；改动不得破坏存量承诺。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Stall"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "canteenId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "pickupLocation": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "pickupLocation",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/stations": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedStations",
+        "summary": "查询工位",
+        "description": "查询工位。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Station"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createStations",
+        "summary": "新增工位",
+        "description": "新增工位。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Station"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/stations/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateStations",
+        "summary": "修改工位",
+        "description": "检查角色与档口范围。已被订单或计划引用的资源保留历史；存在未完成排程批次时禁止停用，返回 409 STATE_CHANGED。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Station"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/shifts": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedShifts",
+        "summary": "查询工位班次",
+        "description": "查询工位班次。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Shift"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createShifts",
+        "summary": "新增工位班次",
+        "description": "新增工位班次。startAt 与 endAt 须位于同一供餐日且 startAt < endAt，不与同工位同日已有班次重叠。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Shift"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "stationId": {
+                    "type": "string",
+                    "example": "2501"
+                  },
+                  "serviceDate": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "startAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "endAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "required": [
+                  "stationId",
+                  "serviceDate",
+                  "startAt",
+                  "endAt"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/shifts/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateShifts",
+        "summary": "修改工位班次",
+        "description": "校验角色、档口范围与乐观锁 version（冲突返回 409 VERSION_CONFLICT）。班次归属工位与供餐日不可变；调整起止时间不得截断已排定的工位批次或与同工位其他班次重叠，否则返回 409 STATE_CHANGED。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Shift"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "startAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "endAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "startAt",
+                  "endAt",
+                  "version"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/dishes": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedDishes",
+        "summary": "查询菜品与制作规格",
+        "description": "查询菜品与制作规格（含已软停用规格）。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Dish"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createDishes",
+        "summary": "新增菜品与制作规格",
+        "description": "新增菜品与制作规格，至少包含一个规格。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Dish"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "category": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "imageUrl": {
+                    "type": "string"
+                  },
+                  "variants": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": {
+                          "type": "string"
+                        },
+                        "stationId": {
+                          "type": "string",
+                          "example": "2501"
+                        },
+                        "maxBatchQty": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "batchMinutes": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "enabled": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "stationId",
+                        "maxBatchQty",
+                        "batchMinutes",
+                        "enabled"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "name",
+                  "category",
+                  "description",
+                  "imageUrl",
+                  "variants"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/dishes/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateDishes",
+        "summary": "修改菜品与制作规格",
+        "description": "检查角色与档口范围。variants 中传 id 更新既有规格、不传 id 新增规格。已被每日菜单、订单或排程批次引用的既有规格不可物理删除（若请求中省略已引用规格 id，返回 409 STATE_CHANGED），须通过 enabled=false 软停用。存在未完成排程批次时，不可变更该规格的 stationId、maxBatchQty 或 batchMinutes。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Dish"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "category": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "imageUrl": {
+                    "type": "string"
+                  },
+                  "variants": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "example": "2501"
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "stationId": {
+                          "type": "string",
+                          "example": "2501"
+                        },
+                        "maxBatchQty": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "batchMinutes": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "enabled": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "stationId",
+                        "maxBatchQty",
+                        "batchMinutes",
+                        "enabled"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "name",
+                  "category",
+                  "description",
+                  "imageUrl",
+                  "variants"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/menu-items": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedMenuItems",
+        "summary": "查询每日菜单项",
+        "description": "查询每日菜单项。包含草稿及已发布菜单项。整日发布状态和发布版本通过整日菜单详情获取。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/MenuItem"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createMenuItems",
+        "summary": "新增每日菜单项",
+        "description": "新增每日菜单项。仅允许为 enabled=true 的规格创建菜单项。仅可向同档口、同供餐日已创建的草稿新增条目。整日菜单缺失返回 404 NOT_FOUND，菜单已发布返回 409 STATE_CHANGED。新增成功时在同一事务将整日菜单版本加一，发布与新增不能交错通过状态校验。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/MenuItem"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "409 STATE_CHANGED。整日菜单已发布或同一规格已加入该日菜单。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "STATE_CHANGED"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "serviceDate": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "variantId": {
+                    "type": "string",
+                    "example": "2501"
+                  },
+                  "unitPriceFen": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "quota": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "onSale": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "serviceDate",
+                  "variantId",
+                  "unitPriceFen",
+                  "quota",
+                  "onSale"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/menu-items/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateMenuItems",
+        "summary": "修改每日菜单项",
+        "description": "检查角色、档口范围与乐观锁 version（冲突返回 409 VERSION_CONFLICT）。供餐日 serviceDate 与规格 variantId 不可修改；新 quota 不得小于当前 occupied，否则返回 409 STATE_CHANGED。草稿条目更新成功时在同一事务将整日菜单版本加一。已发布条目仍可修改价格、配额与 onSale，只推进条目自身版本，并保留存量承诺和历史。条目更新与发布在同一事务边界校验整日状态。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/MenuItem"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "unitPriceFen": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "quota": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "onSale": {
+                    "type": "boolean"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "unitPriceFen",
+                  "quota",
+                  "onSale",
+                  "version"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/daily-menus": {
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createDailyMenu",
+        "summary": "新建整日菜单草稿",
+        "description": "仅 ADMIN 或获授权档口的 STAFF 可调用。按档口和供餐日唯一创建草稿，初始为空。先建草稿再新增菜单项。迁移时按已有菜单项的档口和供餐日回填已发布菜单，保留原公开可见性与每日菜单价格。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/DailyMenu"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "published": {
+                              "type": "boolean",
+                              "enum": [
+                                false
+                              ]
+                            },
+                            "version": {
+                              "type": "integer",
+                              "enum": [
+                                0
+                              ]
+                            }
+                          },
+                          "required": [
+                            "published",
+                            "version"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/LoginRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeDenied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "409 STATE_CHANGED。该档口的该供餐日菜单已存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "STATE_CHANGED"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "serviceDate": {
+                    "type": "string",
+                    "format": "date",
+                    "pattern": "^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$",
+                    "description": "有效供餐日，格式 YYYY-MM-DD，年份 1000–9999。"
+                  }
+                },
+                "required": [
+                  "serviceDate"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/daily-menus/{serviceDate}": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "getDailyMenu",
+        "summary": "查询整日菜单与条目",
+        "description": "仅 ADMIN 或获授权档口的 STAFF 可查询指定日期的草稿或已发布菜单及其条目，包括已停售的条目。菜单缺失返回 404，空草稿的 items 为 []。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "pattern": "^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$",
+              "description": "有效供餐日，格式 YYYY-MM-DD，年份 1000–9999。"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/DailyMenuDetail"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/LoginRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeDenied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/daily-menus/{serviceDate}/publish": {
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "publishDailyMenu",
+        "summary": "发布整日菜单",
+        "description": "仅 ADMIN 或获授权档口的 STAFF 可调用。发布与菜单项写入在同一事务边界校验整日菜单状态和版本。鉴权并定位菜单后，先校验 version，再检查是否已发布或草稿为空。成功时原子地将非空草稿设为已发布并将整日版本加一，保留各条目的 onSale 与价格。发布不可撤回。提交结果不确定时，调用方重新 GET 确认发布状态。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "pattern": "^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$",
+              "description": "有效供餐日，格式 YYYY-MM-DD，年份 1000–9999。"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/DailyMenu"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "published": {
+                              "type": "boolean",
+                              "enum": [
+                                true
+                              ]
+                            },
+                            "version": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "required": [
+                            "published",
+                            "version"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/LoginRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeDenied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "409 VERSION_CONFLICT 表示整日版本不匹配。409 STATE_CHANGED 表示菜单已发布或草稿为空。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "VERSION_CONFLICT",
+                                "STATE_CHANGED"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionCommand"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/slots": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listManagedSlots",
+        "summary": "查询预约时段",
+        "description": "查询预约时段。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Slot"
+                      }
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "serviceDate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "createSlots",
+        "summary": "新增预约时段",
+        "description": "新增预约时段。同档口同日时段不可重叠且 startAt < endAt。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Slot"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "serviceDate": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "startAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "endAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "quota": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "serviceDate",
+                  "startAt",
+                  "endAt",
+                  "quota",
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/staff/stalls/{stallId}/slots/{resourceId}": {
+      "put": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "updateSlots",
+        "summary": "修改预约时段",
+        "description": "检查角色、档口范围与乐观锁 version（冲突返回 409 VERSION_CONFLICT）。供餐日 serviceDate 不可修改；已有订单或计划引用时禁止调整 startAt/endAt，新 quota 不得小于当前 occupied，否则返回 409 STATE_CHANGED。",
+        "x-roles": [
+          "STAFF",
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Slot"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "stallId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "resourceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "startAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "endAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "quota": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "startAt",
+                  "endAt",
+                  "quota",
+                  "enabled",
+                  "version"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/payment-exceptions": {
+      "get": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "listPaymentExceptions",
+        "summary": "跨渠道重复款或待处理退款",
+        "description": "返回异常资金记录，包含档口、订单号、渠道、金额、支付与退款状态及发生时刻，便于管理端展示并按 stallId 跳转订单详情。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "records": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/PaymentException"
+                          }
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "records"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ]
+      }
+    },
+    "/admin/refunds/{refundId}/reconcile": {
+      "post": {
+        "tags": [
+          "管理"
+        ],
+        "operationId": "reconcileRefund",
+        "summary": "重新查证退款状态或安全重试",
+        "description": "使用同一退款申请号重试，不允许更改收款方或提高退款金额。",
+        "x-roles": [
+          "ADMIN"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Refund"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数无效；401 未登录；403 无权限；404 不可见；409 状态、库存或计划冲突；502/503 渠道暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "refundId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/callbacks/wechat/payment": {
+      "post": {
+        "operationId": "wechatPaymentNotify",
+        "tags": [
+          "渠道回调"
+        ],
+        "summary": "处理微信支付异步通知",
+        "security": [],
+        "description": "按微信支付 v3 协议使用原始请求体与请求头验签，核对商户、交易及人民币金额后幂等入账。无需浏览器会话或 CSRF。验签失败或入账异常时必须绕过全局业务异常包装（禁止返回 HTTP 200），按微信协议返回 HTTP 400/500 及 {\"code\":\"FAIL\",\"message\":\"...\"}，以确保渠道按策略重试。",
+        "parameters": [
+          {
+            "name": "Wechatpay-Timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Wechatpay-Nonce",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Wechatpay-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Wechatpay-Serial",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "通知已可靠记录，按微信协议确认"
+          },
+          "400": {
+            "description": "验签失败或报文非法（禁止返回 HTTP 200）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WechatCallbackFail"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务端处理异常，要求微信重试（禁止返回 HTTP 200）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WechatCallbackFail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/callbacks/wechat/refund": {
+      "post": {
+        "operationId": "wechatRefundNotify",
+        "tags": [
+          "渠道回调"
+        ],
+        "summary": "处理微信退款异步通知",
+        "security": [],
+        "description": "按微信支付 v3 协议使用原始请求体与请求头验签，核对商户、退款单号及金额后幂等更新退款结果。无需浏览器会话或 CSRF。验签失败或处理异常时必须绕过全局业务异常包装（禁止返回 HTTP 200），按微信协议返回 HTTP 400/500 及 {\"code\":\"FAIL\",\"message\":\"...\"}。",
+        "parameters": [
+          {
+            "name": "Wechatpay-Timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Wechatpay-Nonce",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Wechatpay-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Wechatpay-Serial",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "通知已可靠记录，按微信协议确认"
+          },
+          "400": {
+            "description": "验签失败或报文非法（禁止返回 HTTP 200）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WechatCallbackFail"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务端处理异常，要求微信重试（禁止返回 HTTP 200）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WechatCallbackFail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/callbacks/alipay/payment": {
+      "post": {
+        "operationId": "alipayPaymentNotify",
+        "tags": [
+          "渠道回调"
+        ],
+        "summary": "处理支付宝支付异步通知",
+        "security": [],
+        "description": "按支付宝开放平台协议使用原始表单参数验签，核对应用/商户、交易及金额后幂等入账。无需浏览器会话或 CSRF。验签失败或入账异常时必须绕过全局业务异常包装，按支付宝协议返回非 200 或纯文本 failure（严禁返回 success 或 HTTP 200 的 JSON 包装体）。支付宝退款通过主动查单核实。",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "通知已可靠记录，响应纯文本 success",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "success"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "验签失败或参数无效，响应纯文本 failure（禁止返回 success 或 HTTP 200 JSON）",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "failure"
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务端处理异常，响应纯文本 failure 以便支付宝重试",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "failure"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "JSESSIONID"
+      }
+    },
+    "schemas": {
+      "Account": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "loginName": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "STUDENT",
+              "STAFF",
+              "ADMIN"
+            ]
+          },
+          "stallIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "loginName",
+          "role",
+          "stallIds",
+          "enabled"
+        ]
+      },
+      "AdminAccount": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Account"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "description": "账号角色、启用状态和档口授权共用的更新版本。新建账号和迁移后的已有账号初始版本为 0。每次成功的账号 PUT 更新使版本加 1。"
+              }
+            },
+            "required": [
+              "version"
+            ]
+          }
+        ]
+      },
+      "VersionCommand": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "version"
+        ]
+      },
+      "Canteen": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ]
+      },
+      "Stall": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "canteenId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pickupLocation": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "canteenId",
+          "name",
+          "pickupLocation",
+          "enabled"
+        ]
+      },
+      "Station": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "stallId",
+          "name",
+          "enabled"
+        ]
+      },
+      "Shift": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stationId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "serviceDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "startAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "stationId",
+          "serviceDate",
+          "startAt",
+          "endAt",
+          "version"
+        ]
+      },
+      "Variant": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "label": {
+            "type": "string"
+          },
+          "stationId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "maxBatchQty": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "batchMinutes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "stationId",
+          "maxBatchQty",
+          "batchMinutes",
+          "enabled"
+        ]
+      },
+      "Dish": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "imageUrl": {
+            "type": "string"
+          },
+          "variants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Variant"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "stallId",
+          "name",
+          "category",
+          "description",
+          "imageUrl",
+          "variants"
+        ]
+      },
+      "MenuItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "serviceDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "dishId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "variantId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "specLabel": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "imageUrl": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "unitPriceFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "quota": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "occupied": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "availableQty": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "onSale": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "stallId",
+          "serviceDate",
+          "dishId",
+          "variantId",
+          "name",
+          "specLabel",
+          "category",
+          "imageUrl",
+          "description",
+          "unitPriceFen",
+          "quota",
+          "occupied",
+          "availableQty",
+          "onSale",
+          "version"
+        ]
+      },
+      "Slot": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "serviceDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "startAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "quota": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "occupied": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "remaining": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "stallId",
+          "serviceDate",
+          "startAt",
+          "endAt",
+          "quota",
+          "occupied",
+          "remaining",
+          "enabled",
+          "version"
+        ]
+      },
+      "OrderInputItem": {
+        "type": "object",
+        "properties": {
+          "menuItemId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "menuItemId",
+          "quantity"
+        ]
+      },
+      "Cart": {
+        "type": "object",
+        "description": "items 中不得包含重复的 menuItemId，否则返回 400 INVALID_INPUT。",
+        "properties": {
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "serviceDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderInputItem"
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "stallId",
+          "serviceDate",
+          "items"
+        ]
+      },
+      "SlotOffer": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "$ref": "#/components/schemas/Slot"
+          },
+          "canBook": {
+            "type": "boolean"
+          },
+          "reasonCode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot",
+          "canBook"
+        ]
+      },
+      "ConfirmedItem": {
+        "type": "object",
+        "properties": {
+          "menuItemId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expectedUnitPriceFen": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "menuItemId",
+          "quantity",
+          "expectedUnitPriceFen"
+        ]
+      },
+      "CreateOrder": {
+        "type": "object",
+        "description": "items 中不得包含重复的 menuItemId，否则返回 400 INVALID_INPUT。",
+        "properties": {
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "slotId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/ConfirmedItem"
+            }
+          }
+        },
+        "required": [
+          "stallId",
+          "slotId",
+          "items"
+        ]
+      },
+      "OrderItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "menuItemId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "variantId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "specLabel": {
+            "type": "string"
+          },
+          "unitPriceFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "lineAmountFen": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "menuItemId",
+          "variantId",
+          "name",
+          "specLabel",
+          "unitPriceFen",
+          "quantity",
+          "lineAmountFen"
+        ]
+      },
+      "PaymentAttempt": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "orderId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "WECHAT",
+              "ALIPAY"
+            ]
+          },
+          "amountFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "CREATED",
+              "PENDING",
+              "SUCCEEDED",
+              "CLOSED",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "orderId",
+          "channel",
+          "amountFen",
+          "state"
+        ]
+      },
+      "Refund": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "paymentId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "amountFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "SUCCEEDED",
+              "FAILED"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "paymentId",
+          "amountFen",
+          "state"
+        ]
+      },
+      "PaymentException": {
+        "type": "object",
+        "properties": {
+          "orderId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "orderNo": {
+            "type": "string"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "7"
+          },
+          "stallName": {
+            "type": "string"
+          },
+          "paymentId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "WECHAT",
+              "ALIPAY"
+            ]
+          },
+          "amountFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "paymentState": {
+            "type": "string",
+            "enum": [
+              "CREATED",
+              "PENDING",
+              "SUCCEEDED",
+              "CLOSED",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "refundId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "refundState": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "SUCCEEDED",
+              "FAILED"
+            ]
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "orderId",
+          "orderNo",
+          "stallId",
+          "stallName",
+          "paymentId",
+          "channel",
+          "amountFen",
+          "paymentState",
+          "reason",
+          "occurredAt"
+        ]
+      },
+      "Order": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "orderNo": {
+            "type": "string"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stallName": {
+            "type": "string"
+          },
+          "pickupLocation": {
+            "type": "string"
+          },
+          "slot": {
+            "$ref": "#/components/schemas/Slot"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            }
+          },
+          "totalFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING_PAYMENT",
+              "PENDING_PREP",
+              "PREPARING",
+              "READY",
+              "PICKED_UP",
+              "CANCELLED"
+            ]
+          },
+          "delayed": {
+            "type": "boolean",
+            "description": "由服务端按当前时刻与排程/窗口起点统一判定：关联批次延误或未在 slot.startAt 前备齐。"
+          },
+          "pickupOverdue": {
+            "type": "boolean",
+            "description": "由服务端判定：state=READY 且当前时刻已超过 slot.endAt（保持 READY 真实交付状态）。"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "holdUntil": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "readyAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pickedUpAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pickupCode": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 16
+          },
+          "payments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentAttempt"
+            }
+          },
+          "refunds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Refund"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "orderNo",
+          "stallId",
+          "stallName",
+          "pickupLocation",
+          "slot",
+          "items",
+          "totalFen",
+          "state",
+          "delayed",
+          "pickupOverdue",
+          "version",
+          "createdAt",
+          "payments",
+          "refunds"
+        ]
+      },
+      "Batch": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stationId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stationName": {
+            "type": "string"
+          },
+          "slotId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "dishId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "dishName": {
+            "type": "string"
+          },
+          "variantId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "specLabel": {
+            "type": "string"
+          },
+          "planStart": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "planEnd": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "delayed": {
+            "type": "boolean",
+            "description": "由服务端判定：PLANNED 且当前时刻超过 planStart，或实际开工晚于 planStart。"
+          },
+          "paidQty": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "heldQty": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PLANNED",
+              "STARTED",
+              "CLOSED"
+            ]
+          },
+          "paidOrderIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "example": "2501"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "stationId",
+          "stationName",
+          "slotId",
+          "dishId",
+          "dishName",
+          "variantId",
+          "specLabel",
+          "planStart",
+          "planEnd",
+          "delayed",
+          "paidQty",
+          "heldQty",
+          "state",
+          "paidOrderIds",
+          "version"
+        ]
+      },
+      "KitchenCard": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "orderNo": {
+            "type": "string"
+          },
+          "slot": {
+            "$ref": "#/components/schemas/Slot"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING_PAYMENT",
+              "PENDING_PREP",
+              "PREPARING",
+              "READY",
+              "PICKED_UP",
+              "CANCELLED"
+            ]
+          },
+          "delayed": {
+            "type": "boolean"
+          },
+          "pickupOverdue": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "paidAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "planStart": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "readyAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "orderNo",
+          "slot",
+          "items",
+          "state",
+          "delayed",
+          "pickupOverdue",
+          "version",
+          "paidAt"
+        ]
+      },
+      "DishCount": {
+        "type": "object",
+        "properties": {
+          "slotId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "variantId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "name": {
+            "type": "string"
+          },
+          "specLabel": {
+            "type": "string"
+          },
+          "pendingQty": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "preparingQty": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "slotId",
+          "variantId",
+          "name",
+          "specLabel",
+          "pendingQty",
+          "preparingQty"
+        ]
+      },
+      "Board": {
+        "type": "object",
+        "properties": {
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "serverTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pending": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KitchenCard"
+            }
+          },
+          "preparing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KitchenCard"
+            }
+          },
+          "ready": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KitchenCard"
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "pending": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "preparing": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ready": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "pending",
+              "preparing",
+              "ready"
+            ]
+          },
+          "dishSummary": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DishCount"
+            }
+          },
+          "batches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Batch"
+            }
+          }
+        },
+        "required": [
+          "stallId",
+          "serverTime",
+          "pending",
+          "preparing",
+          "ready",
+          "counts",
+          "dishSummary",
+          "batches"
+        ]
+      },
+      "PickupMatch": {
+        "type": "object",
+        "properties": {
+          "orderId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "orderNo": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING_PAYMENT",
+              "PENDING_PREP",
+              "PREPARING",
+              "READY",
+              "PICKED_UP",
+              "CANCELLED"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "orderId",
+          "orderNo",
+          "items",
+          "state",
+          "version"
+        ]
+      },
+      "PickupLookup": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 16
+          }
+        },
+        "required": [
+          "code"
+        ]
+      },
+      "PickupConfirm": {
+        "type": "object",
+        "properties": {
+          "orderId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 16
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "orderId",
+          "code",
+          "version"
+        ]
+      },
+      "PaymentLaunch": {
+        "type": "object",
+        "properties": {
+          "attempt": {
+            "$ref": "#/components/schemas/PaymentAttempt"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "REDIRECT",
+              "FORM_HTML",
+              "QUERY_STATUS"
+            ]
+          },
+          "redirectUrl": {
+            "type": "string"
+          },
+          "formHtml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "mode"
+        ]
+      },
+      "Metrics": {
+        "type": "object",
+        "properties": {
+          "orders": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bookedQty": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "readyOrders": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pickedUpOrders": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "receivedFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "refundedFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "netReceivedFen": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "orders",
+          "bookedQty",
+          "readyOrders",
+          "pickedUpOrders",
+          "receivedFen",
+          "refundedFen",
+          "netReceivedFen"
+        ]
+      },
+      "Overview": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "$ref": "#/components/schemas/Metrics"
+          },
+          "byStall": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "stallId": {
+                  "type": "string",
+                  "example": "2501"
+                },
+                "values": {
+                  "$ref": "#/components/schemas/Metrics"
+                }
+              },
+              "required": [
+                "stallId",
+                "values"
+              ]
+            }
+          },
+          "rangeStart": {
+            "type": "string",
+            "format": "date"
+          },
+          "rangeEnd": {
+            "type": "string",
+            "format": "date"
+          }
+        },
+        "required": [
+          "total",
+          "byStall",
+          "rangeStart",
+          "rangeEnd"
+        ]
+      },
+      "StaffOrder": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "2501"
+          },
+          "orderNo": {
+            "type": "string"
+          },
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "stallName": {
+            "type": "string"
+          },
+          "pickupLocation": {
+            "type": "string"
+          },
+          "slot": {
+            "$ref": "#/components/schemas/Slot"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            }
+          },
+          "totalFen": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING_PAYMENT",
+              "PENDING_PREP",
+              "PREPARING",
+              "READY",
+              "PICKED_UP",
+              "CANCELLED"
+            ]
+          },
+          "delayed": {
+            "type": "boolean"
+          },
+          "pickupOverdue": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "holdUntil": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "readyAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pickedUpAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "payments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentAttempt"
+            }
+          },
+          "refunds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Refund"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "orderNo",
+          "stallId",
+          "stallName",
+          "pickupLocation",
+          "slot",
+          "items",
+          "totalFen",
+          "state",
+          "delayed",
+          "pickupOverdue",
+          "version",
+          "createdAt",
+          "payments",
+          "refunds"
+        ],
+        "additionalProperties": false
+      },
+      "WechatCallbackFail": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "FAIL"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "enum": [
+              0
+            ]
+          },
+          "msg": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "INVALID_INPUT",
+                  "LOGIN_REQUIRED",
+                  "SCOPE_DENIED",
+                  "NOT_FOUND",
+                  "MENU_UNAVAILABLE",
+                  "SLOT_FULL",
+                  "NO_PLAN",
+                  "PRICE_CHANGED",
+                  "STATE_CHANGED",
+                  "BATCH_HAS_HELD",
+                  "KEY_REUSED",
+                  "PAYMENT_PENDING",
+                  "CHANNEL_UNAVAILABLE",
+                  "PICKUP_INVALID",
+                  "VERSION_CONFLICT"
+                ]
+              },
+              "alternativeSlotIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "example": "2501"
+                }
+              },
+              "currentState": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ]
+      },
+      "DailyMenu": {
+        "type": "object",
+        "properties": {
+          "stallId": {
+            "type": "string",
+            "example": "2501"
+          },
+          "serviceDate": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$",
+            "description": "有效供餐日，格式 YYYY-MM-DD，年份 1000–9999。"
+          },
+          "published": {
+            "type": "boolean",
+            "description": "false 为草稿，true 为已发布。只能从草稿转为已发布。"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "发布校验版本。建草稿时为 0，草稿每次条目写入以及发布时各加一。已发布条目修改只推进条目自身版本。"
+          }
+        },
+        "required": [
+          "stallId",
+          "serviceDate",
+          "published",
+          "version"
+        ]
+      },
+      "DailyMenuDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DailyMenu"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MenuItem"
+                }
+              }
+            },
+            "required": [
+              "items"
+            ]
+          }
+        ]
+      }
+    },
+    "responses": {
+      "InvalidInput": {
+        "description": "400 INVALID_INPUT。请求参数无效。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "INVALID_INPUT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "LoginRequired": {
+        "description": "401 LOGIN_REQUIRED。登录会话失效或尚未登录。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "LOGIN_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "ScopeDenied": {
+        "description": "403 SCOPE_DENIED。角色或档口范围不符，或写请求未通过 CSRF 校验。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "SCOPE_DENIED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "404 NOT_FOUND。请求的资源不存在或不可见。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

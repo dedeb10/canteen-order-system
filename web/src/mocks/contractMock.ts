@@ -418,9 +418,9 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
 
     if (method === 'POST' && path === '/auth/login') {
       const body = parseJsonBody<{ loginName?: string; password?: string }>(config.data)
-      const loginName = (body.loginName || '').trim()
-      const password = body.password || ''
-      if (!loginName || !password) {
+      const loginName = typeof body.loginName === 'string' ? body.loginName : ''
+      const password = typeof body.password === 'string' ? body.password : ''
+      if (!loginName.trim() || !password) {
         return buildErrorRejection(config, 400, '请输入账号和密码', {
           reason: 'INVALID_INPUT',
         })
@@ -455,6 +455,8 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
     }
 
     if (method === 'POST' && path === '/auth/logout') {
+      const auth = guardRoles(config, ['STUDENT', 'STAFF', 'ADMIN'])
+      if (!auth.ok) return auth.rejection
       state.currentAccountId = null
       state.currentToken = null
       return buildSuccessResponse(config, { loggedOut: true })

@@ -92,15 +92,18 @@ function openEditDialog(acc: Account) {
 async function toggleEnabled(acc: Account) {
   feedback.value = null
   try {
-    const nextEnabled = !acc.enabled
-    await adminApi.updateAccount(acc.id, {
-      role: acc.role,
+    // 提交完整 PUT 前拉取最新账号状态，避免覆盖并发修改的 role 或 stallIds
+    const allLatest = await adminApi.listAllAccounts()
+    const latest = allLatest.find((item) => item.id === acc.id) ?? acc
+    const nextEnabled = !latest.enabled
+    await adminApi.updateAccount(latest.id, {
+      role: latest.role,
       enabled: nextEnabled,
-      stallIds: acc.role === 'STAFF' ? acc.stallIds : [],
+      stallIds: latest.role === 'STAFF' ? latest.stallIds : [],
     })
     feedback.value = {
       type: 'success',
-      text: `账号 ${acc.loginName} 已${nextEnabled ? '恢复启用' : '禁用（服务端将立即失效其现有 Session）'}`,
+      text: `账号 ${latest.loginName} 已${nextEnabled ? '恢复启用' : '禁用（服务端将立即失效其现有 Session）'}`,
     }
     await loadData()
   } catch (err) {

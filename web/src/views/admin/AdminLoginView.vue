@@ -31,7 +31,7 @@ const studentBlockedNotice = ref('')
 const entryDescription = computed(() =>
   entryMode.value === 'ADMIN'
     ? '管理食堂、档口、负责人关联、账号权限及全局运营配置'
-    : '管理授权档口的菜品、每日菜单发布、库存及备餐配置',
+    : '管理授权档口的菜品、每日菜单、库存及备餐配置',
 )
 
 function resolvePostLoginPath(role: Role): string {
@@ -52,17 +52,13 @@ function resolvePostLoginPath(role: Role): string {
 function validate(): boolean {
   fieldErrors.loginName = ''
   fieldErrors.password = ''
-  const name = form.loginName.trim()
-  if (!name) {
+  // 登录校验以 OpenAPI v0.2.0 与后端实际规则为准：仅保留必要非空校验，不限制最小长度，不改写账号与密码
+  if (!form.loginName || !form.loginName.trim()) {
     fieldErrors.loginName =
       entryMode.value === 'ADMIN' ? '请输入管理员登录名' : '请输入档口负责人登录名'
-  } else if (name.length < 3 || name.length > 32) {
-    fieldErrors.loginName = '登录名长度需为 3~32 位字符'
   }
   if (!form.password) {
     fieldErrors.password = '请输入登录密码'
-  } else if (form.password.length < 6) {
-    fieldErrors.password = '登录密码至少 6 位'
   }
   return !fieldErrors.loginName && !fieldErrors.password
 }
@@ -101,7 +97,8 @@ function fillDemo(mode: EntryMode) {
 }
 
 async function logoutAndRetry() {
-  await session.logout()
+  const loggedOut = await session.logout()
+  if (!loggedOut) return
   studentBlockedNotice.value = ''
   form.password = ''
 }
@@ -163,6 +160,15 @@ onMounted(async () => {
         @close="session.clearNotice()"
       />
 
+      <el-alert
+        v-if="session.logoutError"
+        :title="session.logoutError"
+        type="error"
+        show-icon
+        closable
+        @close="session.clearLogoutError()"
+      />
+
       <div v-if="studentBlockedNotice" class="blocked-box" role="alert">
         <p>{{ studentBlockedNotice }}</p>
         <div class="blocked-actions">
@@ -198,7 +204,7 @@ onMounted(async () => {
             v-model="form.password"
             type="password"
             autocomplete="current-password"
-            placeholder="请输入 6 位以上登录密码"
+            placeholder="请输入登录密码"
             class="field-input"
             :class="{ invalid: Boolean(fieldErrors.password) }"
             @input="fieldErrors.password = ''"

@@ -42,7 +42,8 @@ function goAllowedHome() {
 }
 
 async function switchAccount() {
-  await session.logout()
+  const loggedOut = await session.logout()
+  if (!loggedOut) return
   const loginPath =
     portalHint.value === 'kitchen'
       ? '/kitchen/login'
@@ -87,6 +88,10 @@ async function switchAccount() {
       <p class="security-note">
         提示：前端路由拦截仅用于页面导航体验优化，真实接口访问权限均由 Spring Boot 服务端 Session 强校验。
       </p>
+
+      <div v-if="session.logoutError" class="logout-error" role="alert">
+        {{ session.logoutError }}
+      </div>
 
       <div class="action-row">
         <button type="button" class="btn-primary" @click="goAllowedHome">
@@ -191,6 +196,16 @@ async function switchAccount() {
   margin: 0;
   font-size: 12px;
   color: #6b7280;
+  line-height: 1.5;
+}
+
+.logout-error {
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 13px;
   line-height: 1.5;
 }
 

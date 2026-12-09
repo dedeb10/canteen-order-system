@@ -16,7 +16,7 @@ const menuItems = ref<MenuItem[]>([])
 const stallDishes = ref<Dish[]>([])
 const saleFilter = ref<'ALL' | 'ON' | 'OFF'>('ALL')
 const loading = ref(false)
-const publishing = ref(false)
+const busyItemId = ref<string | null>(null)
 const saving = ref(false)
 const feedback = ref<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null)
 
@@ -28,19 +28,11 @@ const addDialog = ref(false)
 const addForm = reactive({ variantId: '', priceYuan: 15, quota: 40, onSale: true })
 const formError = ref('')
 
-const publishedCount = computed(() => menuItems.value.filter((m) => m.onSale).length)
-const unpublishedItems = computed(() => menuItems.value.filter((m) => !m.onSale))
+const onSaleCount = computed(() => menuItems.value.filter((m) => m.onSale).length)
+const offSaleCount = computed(() => menuItems.value.filter((m) => !m.onSale).length)
 const totalAvailableQty = computed(() =>
   menuItems.value.filter((m) => m.onSale).reduce((sum, m) => sum + m.availableQty, 0),
 )
-
-const menuStatusInfo = computed(() => {
-  const total = menuItems.value.length
-  if (total === 0) return { label: '未配置菜单', type: 'info' as const }
-  if (publishedCount.value === 0) return { label: '待发布（全部停售）', type: 'warning' as const }
-  if (publishedCount.value < total) return { label: '部分发布', type: 'primary' as const }
-  return { label: '已全部发布', type: 'success' as const }
-})
 
 const filteredItems = computed(() =>
   menuItems.value.filter((m) => {
@@ -61,11 +53,19 @@ const availableVariantOptions = computed(() =>
 )
 
 function formatErr(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) return err.message || fallback
+  if (err instanceof ApiError) {
+    if (err.httpStatus === 409 && err.reason === 'VERSION_CONFLICT') {
+      return `版本冲突（409 VERSION_CONFLICT）：该菜品已被其他操作更新，已自动刷新最新版本号，请核对后重试`
+    }
+    if (err.httpStatus === 409 && err.reason === 'STATE_CHANGED') {
+      return `状态冲突（409 STATE_CHANGED）：${err.message || '当前占用数已变化'}，已刷新最新数据`
+    }
+    return err.message || fallback
+  }
   return err instanceof Error ? err.message : fallback
 }
 
-async function loadData() {
+async function loadData(preserveFeedback = false) {
   if (!selectedStallId.value) {
     menuItems.value = []
     stallDishes.value = []
@@ -80,7 +80,9 @@ async function loadData() {
     menuItems.value = items
     stallDishes.value = dishes
   } catch (err) {
-    feedback.value = { type: 'error', text: formatErr(err, '加载每日菜单失败') }
+    if (!preserveFeedback) {
+      feedback.value = { type: 'error', text: formatErr(err, '加载每日菜单失败') }
+    }
   } finally {
     loading.value = false
   }
@@ -115,10 +117,14 @@ async function handleUpdate() {
     return
   }
 
+  const targetId = editingItem.value.id
+  const targetLabel = `${editingItem.value.name}（${editingItem.value.specLabel}）`
+
   saving.value = true
+  formError.value = ''
   feedback.value = null
   try {
-    await adminApi.updateMenuItem(selectedStallId.value, editingItem.value.id, {
+    await adminApi.updateMenuItem(selectedStallId.value, targetId, {
       unitPriceFen: Math.round(editForm.priceYuan * 100),
       quota: editForm.quota,
       onSale: editForm.onSale,
@@ -127,70 +133,49 @@ async function handleUpdate() {
     editDialog.value = false
     feedback.value = {
       type: 'success',
-      text: `已更新「${editingItem.value.name}（${editingItem.value.specLabel}）」当日售价与配额`,
+      text: `已更新「${targetLabel}」的售价、配额与启停状态`,
     }
-    await loadData()
+    await loadData(true)
   } catch (err) {
     formError.value = formatErr(err, '更新菜单项失败')
+    if (err instanceof ApiError && err.httpStatus === 409) {
+      await loadData(true)
+      const refreshed = menuItems.value.find((m) => m.id === targetId)
+      if (refreshed) {
+        editingItem.value = refreshed
+      }
+    }
   } finally {
     saving.value = false
   }
 }
 
-async function handleToggleSale(row: MenuItem, targetOnSale?: boolean) {
-  const nextSale = targetOnSale ?? !row.onSale
+async function handleToggleSale(row: MenuItem, targetOnSale: boolean) {
+  if (busyItemId.value === row.id) return
+  busyItemId.value = row.id
   feedback.value = null
   try {
     await adminApi.updateMenuItem(selectedStallId.value, row.id, {
       unitPriceFen: row.unitPriceFen,
       quota: row.quota,
-      onSale: nextSale,
+      onSale: targetOnSale,
       version: row.version,
     })
     feedback.value = {
       type: 'success',
-      text: nextSale
-        ? `已恢复发布「${row.name}（${row.specLabel}）」至 ${serviceDate.value} 菜单`
-        : `已将「${row.name}（${row.specLabel}）」从 ${serviceDate.value} 在售菜单中下架停售（保留历史引用）`,
+      text: targetOnSale
+        ? `已将「${row.name}（${row.specLabel}）」设为启售中`
+        : `已将「${row.name}（${row.specLabel}）」设为已停售（保留历史订单引用）`,
     }
-    await loadData()
+    await loadData(true)
   } catch (err) {
-    feedback.value = { type: 'error', text: formatErr(err, '切换启售状态失败') }
-  }
-}
-
-async function handlePublishDailyMenu() {
-  if (unpublishedItems.value.length === 0) return
-  publishing.value = true
-  feedback.value = null
-  let okCount = 0
-  let failCount = 0
-  for (const item of unpublishedItems.value) {
-    try {
-      await adminApi.updateMenuItem(selectedStallId.value, item.id, {
-        unitPriceFen: item.unitPriceFen,
-        quota: item.quota,
-        onSale: true,
-        version: item.version,
-      })
-      okCount += 1
-    } catch {
-      failCount += 1
+    feedback.value = { type: 'error', text: formatErr(err, targetOnSale ? '启售操作失败' : '停售操作失败') }
+    if (err instanceof ApiError && err.httpStatus === 409) {
+      await loadData(true)
     }
+  } finally {
+    busyItemId.value = null
   }
-  await loadData()
-  if (failCount === 0) {
-    feedback.value = {
-      type: 'success',
-      text: `已发布 ${serviceDate.value} 每日菜单，共启售 ${okCount} 个菜品规格，学生端现可正常浏览预约`,
-    }
-  } else {
-    feedback.value = {
-      type: 'warning',
-      text: `本次发布成功 ${okCount} 项，失败 ${failCount} 项（可能因数据版本冲突，已自动刷新列表）`,
-    }
-  }
-  publishing.value = false
 }
 
 async function handleAddMenuItem() {
@@ -218,10 +203,10 @@ async function handleAddMenuItem() {
     feedback.value = {
       type: 'success',
       text: addForm.onSale
-        ? `已添加并发布至 ${serviceDate.value} 每日菜单`
-        : `已添加到 ${serviceDate.value} 菜单（暂存待发布状态）`,
+        ? `已添加至 ${serviceDate.value} 每日菜单（当前状态：启售中）`
+        : `已添加至 ${serviceDate.value} 每日菜单（当前状态：已停售）`,
     }
-    await loadData()
+    await loadData(true)
   } catch (err) {
     formError.value = formatErr(err, '添加每日菜单项失败')
   } finally {
@@ -234,7 +219,7 @@ function progressPercent(item: MenuItem): number {
   return Math.min(100, Math.round((item.occupied / item.quota) * 100))
 }
 
-watch([selectedStallId, serviceDate], loadData)
+watch([selectedStallId, serviceDate], () => loadData())
 
 onMounted(async () => {
   await session.ensureInitialized()
@@ -248,25 +233,25 @@ onMounted(async () => {
 
 <template>
   <section class="admin-page">
-    <!-- 每日菜单发布状态摘要条 -->
+    <!-- 当日菜单项销售概况（按单项启售/停售精确统计，不混淆整日草稿发布） -->
     <div class="status-strip tabular-nums">
       <div class="status-box main">
-        <span class="status-label">当日菜单状态（{{ serviceDate }}）</span>
+        <span class="status-label">当日菜单项配置（{{ serviceDate }}）</span>
         <div class="status-badge-row">
-          <el-tag :type="menuStatusInfo.type" effect="dark">{{ menuStatusInfo.label }}</el-tag>
-          <span class="status-sub">已发布 {{ publishedCount }} / 共 {{ menuItems.length }} 项</span>
+          <strong class="status-num">{{ menuItems.length }} 项</strong>
+          <span class="status-sub">按单项控制启售/停售与版本号</span>
         </div>
       </div>
       <div class="status-box">
-        <span class="status-label">在售已发布规格</span>
-        <strong class="status-num ok">{{ publishedCount }}</strong>
+        <span class="status-label">启售中菜品项</span>
+        <strong class="status-num ok">{{ onSaleCount }}</strong>
       </div>
       <div class="status-box">
-        <span class="status-label">待发布 / 已下架规格</span>
-        <strong class="status-num warn">{{ unpublishedItems.length }}</strong>
+        <span class="status-label">已停售菜品项</span>
+        <strong class="status-num warn">{{ offSaleCount }}</strong>
       </div>
       <div class="status-box">
-        <span class="status-label">在售总可约余量</span>
+        <span class="status-label">启售项总可约余量</span>
         <strong class="status-num">{{ totalAvailableQty }} 份</strong>
       </div>
     </div>
@@ -290,19 +275,12 @@ onMounted(async () => {
         />
         <el-select v-model="saleFilter" style="width: 130px">
           <el-option label="全部状态" value="ALL" />
-          <el-option label="已发布在售" value="ON" />
-          <el-option label="待发布/已下架" value="OFF" />
+          <el-option label="启售中" value="ON" />
+          <el-option label="已停售" value="OFF" />
         </el-select>
       </div>
       <div class="filter-right">
-        <el-button
-          type="success"
-          :loading="publishing"
-          :disabled="unpublishedItems.length === 0 || !selectedStallId"
-          @click="handlePublishDailyMenu"
-        >
-          发布当日菜单（全部启售 {{ unpublishedItems.length }} 项）
-        </el-button>
+        <el-button :loading="loading" @click="loadData()">刷新</el-button>
         <el-button type="primary" :disabled="!selectedStallId" @click="openAddDialog">
           添加菜品到当日菜单
         </el-button>
@@ -362,13 +340,11 @@ onMounted(async () => {
           </template>
         </el-table-column>
 
-        <el-table-column label="菜单状态" width="135">
+        <el-table-column label="销售状态" width="115">
           <template #default="{ row }">
-            <div class="sale-cell">
-              <el-tag :type="row.onSale ? 'success' : 'info'" size="small">
-                {{ row.onSale ? '已发布在售' : '已下架/待发布' }}
-              </el-tag>
-            </div>
+            <el-tag :type="row.onSale ? 'success' : 'info'" size="small">
+              {{ row.onSale ? '启售中' : '已停售' }}
+            </el-tag>
           </template>
         </el-table-column>
 
@@ -378,24 +354,26 @@ onMounted(async () => {
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="190" align="right">
+        <el-table-column label="操作" width="175" align="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row as MenuItem)">调价/调额</el-button>
             <el-button
               v-if="row.onSale"
               link
               type="warning"
+              :disabled="busyItemId === row.id"
               @click="handleToggleSale(row as MenuItem, false)"
             >
-              下架移除
+              停售
             </el-button>
             <el-button
               v-else
               link
               type="success"
+              :disabled="busyItemId === row.id"
               @click="handleToggleSale(row as MenuItem, true)"
             >
-              立即发布
+              启售
             </el-button>
           </template>
         </el-table-column>
@@ -403,10 +381,11 @@ onMounted(async () => {
     </div>
 
     <!-- 调价/调额弹窗 -->
-    <el-dialog v-model="editDialog" title="调整每日菜单售价与配额" width="430px">
+    <el-dialog v-model="editDialog" title="调整每日菜单项售价与配额" width="440px">
       <el-form v-if="editingItem" label-position="top">
         <el-form-item label="菜单项">
           <strong>{{ editingItem.name }}（{{ editingItem.specLabel }}）</strong>
+          <span class="ver-note tabular-nums">当前版本 v{{ editingItem.version }}</span>
         </el-form-item>
         <el-form-item label="售价（元，提交时自动换算整型分）">
           <el-input-number v-model="editForm.priceYuan" :min="0.5" :step="0.5" :precision="2" style="width: 100%" />
@@ -414,8 +393,8 @@ onMounted(async () => {
         <el-form-item :label="`当日总配额（不得低于当前已占 ${editingItem.occupied} 份）`">
           <el-input-number v-model="editForm.quota" :min="editingItem.occupied" :max="500" style="width: 100%" />
         </el-form-item>
-        <el-form-item label="发布状态">
-          <el-switch v-model="editForm.onSale" active-text="已发布在售" inactive-text="下架停售" />
+        <el-form-item label="销售状态">
+          <el-switch v-model="editForm.onSale" active-text="启售中" inactive-text="已停售" />
         </el-form-item>
         <el-alert v-if="formError" :title="formError" type="error" show-icon :closable="false" />
       </el-form>
@@ -452,11 +431,11 @@ onMounted(async () => {
         <el-form-item label="当日可售配额（份）" required>
           <el-input-number v-model="addForm.quota" :min="1" :max="500" style="width: 100%" />
         </el-form-item>
-        <el-form-item label="初始状态">
+        <el-form-item label="初始销售状态">
           <el-switch
             v-model="addForm.onSale"
-            active-text="添加后立即发布启售"
-            inactive-text="暂存为待发布（稍后一键发布）"
+            active-text="添加后立即启售"
+            inactive-text="添加为已停售"
           />
         </el-form-item>
         <el-alert v-if="formError" :title="formError" type="error" show-icon :closable="false" />
@@ -512,15 +491,14 @@ onMounted(async () => {
 
 .status-badge-row {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 10px;
   flex-wrap: wrap;
 }
 
 .status-sub {
-  font-size: 12.5px;
-  color: #374151;
-  font-weight: 600;
+  font-size: 12px;
+  color: #6b7280;
 }
 
 .status-num {
@@ -620,6 +598,12 @@ onMounted(async () => {
 
 .quota-nums strong.danger {
   color: #dc2626;
+}
+
+.ver-note {
+  margin-left: 8px;
+  font-size: 12px;
+  color: #6b7280;
 }
 
 .muted-hint {

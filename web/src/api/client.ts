@@ -1,5 +1,5 @@
 import type { AxiosInstance } from 'axios'
-import { createHttpClient, ensureCsrfToken, requestData, setCsrfToken } from '@/api/http'
+import { ApiError, createHttpClient, ensureCsrfToken, requestData, setCsrfToken } from '@/api/http'
 import { createContractMockAdapter } from '@/mocks/contractMock'
 import type {
   Account,
@@ -42,9 +42,9 @@ import { DEFAULT_SERVICE_DATE } from '@/utils/format'
  * - M2–M4 尚未实现后端的模块（下单/支付/取消、取餐时段、班次、KDS 订单看板与履约、统计概览、异常资金）：
  *   默认保留独立契约 Mock，并在页面显式标注演示来源；配置 VITE_MOCK_UNIMPLEMENTED=false 可全量直连后端。
  */
-const envEnableMock = import.meta.env.VITE_ENABLE_MOCK
+// 测试环境强制启用契约 Mock，避免外部 shell 的 VITE_ENABLE_MOCK 环境变量污染测试结果
 export const isM1MockEnabled =
-  envEnableMock === 'true' || (envEnableMock === undefined && import.meta.env.MODE === 'test')
+  import.meta.env.MODE === 'test' || import.meta.env.VITE_ENABLE_MOCK === 'true'
 export const isFutureMockEnabled =
   isM1MockEnabled || import.meta.env.VITE_MOCK_UNIMPLEMENTED !== 'false'
 
@@ -99,15 +99,38 @@ export function createApiBundle(m1Client: AxiosInstance, futureClient: AxiosInst
         skipUnauthorizedHandler: options?.silent ?? true,
       }),
     logout: async () => {
-      try {
-        return await requestData<{ loggedOut: boolean }>(m1Client, {
+      const sendLogout = () =>
+        requestData<{ loggedOut: boolean }>(m1Client, {
           method: 'POST',
           url: '/auth/logout',
           skipUnauthorizedHandler: true,
+          skipForbiddenHandler: true,
         })
-      } finally {
-        setCsrfToken(null, m1Client)
+
+      let res: { loggedOut: boolean }
+      try {
+        res = await sendLogout()
+      } catch (err) {
+        // CSRF 失效时服务端通常返回 403，允许刷新一次 CSRF Token 后有限重试一次
+        if (err instanceof ApiError && err.httpStatus === 403) {
+          await ensureCsrfToken(m1Client, true)
+          res = await sendLogout()
+        } else {
+          throw err
+        }
       }
+
+      if (!res?.loggedOut) {
+        throw new ApiError({
+          message: '服务端未确认退出登录状态',
+          httpStatus: 500,
+          reason: 'STATE_CHANGED',
+        })
+      }
+
+      // 仅在服务端明确确认注销成功后清空本地 CSRF 缓存
+      setCsrfToken(null, m1Client)
+      return res
     },
   }
 
@@ -472,6 +495,26 @@ export function createApiBundle(m1Client: AxiosInstance, futureClient: AxiosInst
         url: '/admin/accounts',
         params,
       }),
+    /**
+     * 严格基于现有 GET /admin/accounts 分页拉取全部账号，避免只读第一页造成漏查或过期覆盖。
+     */
+    listAllAccounts: async (pageSize = 100): Promise<Account[]> => {
+      const safeSize = Math.min(100, Math.max(1, Math.trunc(pageSize)))
+      const byId = new Map<string, Account>()
+      let page = 1
+      const maxPages = 100
+      while (page <= maxPages) {
+        const res = await adminApi.listAccounts({ page, pageSize: safeSize })
+        for (const acc of res.records) {
+          byId.set(acc.id, acc)
+        }
+        if (res.records.length === 0 || byId.size >= res.total || res.records.length < safeSize) {
+          break
+        }
+        page += 1
+      }
+      return Array.from(byId.values())
+    },
     createAccount: (payload: {
       loginName: string
       role: Role

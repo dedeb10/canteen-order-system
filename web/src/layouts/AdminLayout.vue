@@ -102,8 +102,10 @@ const operatorInitial = computed(() => operatorName.value.slice(0, 1).toUpperCas
 async function handleLogout() {
   loggingOut.value = true
   try {
-    await session.logout()
-    await router.replace('/admin/login')
+    const loggedOut = await session.logout()
+    if (loggedOut) {
+      await router.replace('/admin/login')
+    }
   } finally {
     loggingOut.value = false
   }
@@ -196,6 +198,15 @@ async function handleLogout() {
       </header>
 
       <main class="admin-main">
+        <el-alert
+          v-if="session.logoutError"
+          :title="session.logoutError"
+          type="error"
+          show-icon
+          closable
+          class="logout-alert"
+          @close="session.clearLogoutError()"
+        />
         <router-view />
       </main>
     </div>
@@ -484,5 +495,9 @@ async function handleLogout() {
   max-width: 1600px;
   width: 100%;
   margin: 0 auto;
+}
+
+.logout-alert {
+  margin-bottom: 14px;
 }
 </style>

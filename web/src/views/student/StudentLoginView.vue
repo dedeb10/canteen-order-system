@@ -33,20 +33,13 @@ const safeRedirect = computed(() => {
 function validate(): boolean {
   fieldErrors.loginName = ''
   fieldErrors.password = ''
-  const name = form.loginName.trim()
 
-  if (!name) {
+  // 登录校验严格对齐 OpenAPI v0.2.0（仅校验必填，不添加后端未要求的最小长度或字符集限制，不改写账号与密码）
+  if (!form.loginName || !form.loginName.trim()) {
     fieldErrors.loginName = '请输入学号或学生登录名'
-  } else if (name.length < 3 || name.length > 32) {
-    fieldErrors.loginName = '登录名长度需为 3~32 位字符'
-  } else if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
-    fieldErrors.loginName = '登录名仅支持字母、数字及 _ . -'
   }
-
   if (!form.password) {
     fieldErrors.password = '请输入登录密码'
-  } else if (form.password.length < 6) {
-    fieldErrors.password = '密码长度至少为 6 位'
   }
 
   return !fieldErrors.loginName && !fieldErrors.password
@@ -85,14 +78,15 @@ function fillDemoStudent() {
 }
 
 async function handleLogoutAndReset() {
-  await session.logout()
+  const loggedOut = await session.logout()
+  if (!loggedOut) return
   roleMismatchNotice.value = ''
   form.password = ''
 }
 
 onMounted(async () => {
-  if (typeof route.query.loginName === 'string' && route.query.loginName.trim()) {
-    form.loginName = route.query.loginName.trim()
+  if (typeof route.query.loginName === 'string' && route.query.loginName) {
+    form.loginName = route.query.loginName
   }
   await session.ensureInitialized()
   if (session.account && session.account.role === 'STUDENT') {
@@ -112,6 +106,11 @@ onMounted(async () => {
     <div v-if="session.sessionNotice" class="banner warn" role="status">
       <span>{{ session.sessionNotice }}</span>
       <button type="button" class="banner-close" @click="session.clearNotice()">×</button>
+    </div>
+
+    <div v-if="session.logoutError" class="banner err" role="alert">
+      <span>{{ session.logoutError }}</span>
+      <button type="button" class="banner-close" @click="session.clearLogoutError()">×</button>
     </div>
 
     <div v-if="roleMismatchNotice && session.account" class="card mismatch-card">
@@ -153,7 +152,7 @@ onMounted(async () => {
           v-model="form.password"
           type="password"
           autocomplete="current-password"
-          placeholder="请输入 6 位以上登录密码"
+          placeholder="请输入登录密码"
           class="field-input"
           :class="{ invalid: Boolean(fieldErrors.password) }"
           @input="fieldErrors.password = ''"

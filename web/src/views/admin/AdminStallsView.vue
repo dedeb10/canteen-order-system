@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { adminApi } from '@/api/client'
 import { ApiError } from '@/api/http'
 import type { Account, Canteen, Stall } from '@/types/api'
+
+const router = useRouter()
 
 const canteens = ref<Canteen[]>([])
 const stalls = ref<Stall[]>([])
@@ -11,18 +14,21 @@ const selectedCanteenId = ref('')
 const keyword = ref('')
 const loading = ref(false)
 const saving = ref(false)
-const feedback = ref<{ type: 'success' | 'error'; text: string } | null>(null)
+const feedback = ref<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null)
 
 const dialogVisible = ref(false)
 const editingStall = ref<Stall | null>(null)
 const formError = ref('')
 const form = reactive({ canteenId: '', name: '', pickupLocation: '', enabled: true })
 
-// 档口负责人（STAFF）关联弹窗（严格走 PUT /admin/accounts/{accountId}）
+// 档口负责人（STAFF）关联弹窗：仅操作管理员显式勾选增删的 stallIds，提交前重新分页拉取最新账号，绝不覆盖 role/enabled/其他档口
 const managerDialogVisible = ref(false)
 const managerTargetStall = ref<Stall | null>(null)
+const initialAssignedIds = ref<string[]>([])
 const selectedManagerIds = ref<string[]>([])
+const loadingManagers = ref(false)
 const savingManagers = ref(false)
+const managerDialogError = ref('')
 
 const canteenMap = computed(() => {
   const m = new Map<string, string>()
@@ -62,19 +68,26 @@ function formatErr(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback
 }
 
-async function loadData() {
+async function fetchFreshStaffAccounts(): Promise<Account[]> {
+  const allAccounts = await adminApi.listAllAccounts()
+  return allAccounts.filter((a) => a.role === 'STAFF')
+}
+
+async function loadData(preserveFeedback = false) {
   loading.value = true
   try {
-    const [canteenList, accPage] = await Promise.all([
+    const [canteenList, freshStaff] = await Promise.all([
       adminApi.listCanteens(),
-      adminApi.listAccounts({ page: 1, pageSize: 100 }),
+      fetchFreshStaffAccounts(),
     ])
     canteens.value = canteenList
-    staffAccounts.value = accPage.records.filter((a) => a.role === 'STAFF')
+    staffAccounts.value = freshStaff
     const nested = await Promise.all(canteenList.map((c) => adminApi.listStalls(c.id)))
     stalls.value = nested.flat()
   } catch (err) {
-    feedback.value = { type: 'error', text: formatErr(err, '加载档口与负责人数据失败') }
+    if (!preserveFeedback) {
+      feedback.value = { type: 'error', text: formatErr(err, '加载档口与负责人数据失败') }
+    }
   } finally {
     loading.value = false
   }
@@ -136,7 +149,7 @@ async function handleSave() {
       feedback.value = { type: 'success', text: `已新增档口「${name}」` }
     }
     dialogVisible.value = false
-    await loadData()
+    await loadData(true)
   } catch (err) {
     formError.value = formatErr(err, '保存档口失败')
   } finally {
@@ -157,62 +170,108 @@ async function toggleEnabled(row: Stall) {
       type: 'success',
       text: `档口「${row.name}」已${nextEnabled ? '恢复营业' : '停用'}`,
     }
-    await loadData()
+    await loadData(true)
   } catch (err) {
     feedback.value = { type: 'error', text: formatErr(err, '切换档口状态失败') }
   }
 }
 
-function openManagerDialog(stall: Stall) {
+async function openManagerDialog(stall: Stall) {
   managerTargetStall.value = stall
-  const assigned = managersByStall.value.get(stall.id) ?? []
-  selectedManagerIds.value = assigned.map((a) => a.id)
+  managerDialogError.value = ''
   managerDialogVisible.value = true
+  loadingManagers.value = true
+  try {
+    // 打开弹窗时先分页拉取最新全量 STAFF 账号，避免展示过期启用状态或漏掉后续分页账号
+    const freshStaff = await fetchFreshStaffAccounts()
+    staffAccounts.value = freshStaff
+    const assigned = freshStaff.filter((acc) => acc.stallIds.includes(stall.id)).map((a) => a.id)
+    initialAssignedIds.value = [...assigned]
+    selectedManagerIds.value = [...assigned]
+  } catch (err) {
+    managerDialogError.value = formatErr(err, '刷新最新账号列表失败，请重试')
+  } finally {
+    loadingManagers.value = false
+  }
 }
 
 async function saveManagers() {
   if (!managerTargetStall.value) return
   const targetStallId = managerTargetStall.value.id
-  const targetSet = new Set(selectedManagerIds.value)
-  const changedAccounts = staffAccounts.value.filter((acc) => {
-    const currentlyAssigned = acc.stallIds.includes(targetStallId)
-    const shouldAssign = targetSet.has(acc.id)
-    return currentlyAssigned !== shouldAssign
-  })
+  const initialSet = new Set(initialAssignedIds.value)
+  const selectedSet = new Set(selectedManagerIds.value)
 
-  if (changedAccounts.length === 0) {
+  const addedIds = selectedManagerIds.value.filter((id) => !initialSet.has(id))
+  const removedIds = initialAssignedIds.value.filter((id) => !selectedSet.has(id))
+  const touchedIds = [...addedIds, ...removedIds]
+
+  if (touchedIds.length === 0) {
     managerDialogVisible.value = false
     return
   }
 
   savingManagers.value = true
+  managerDialogError.value = ''
   feedback.value = null
   try {
-    for (const acc of changedAccounts) {
-      const nextStallIds = targetSet.has(acc.id)
-        ? Array.from(new Set([...acc.stallIds, targetStallId]))
-        : acc.stallIds.filter((sid) => sid !== targetStallId)
+    // 发起完整 PUT 前强制重新分页拉取最新全量账号，严格保留最新 role / enabled / 其他已有档口授权
+    const latestAll = await adminApi.listAllAccounts()
+    const latestById = new Map<string, Account>()
+    latestAll.forEach((acc) => latestById.set(acc.id, acc))
 
-      await adminApi.updateAccount(acc.id, {
-        role: acc.role,
-        enabled: acc.enabled,
+    let updatedCount = 0
+    const skippedReasons: string[] = []
+
+    for (const accountId of touchedIds) {
+      const latest = latestById.get(accountId)
+      if (!latest) {
+        skippedReasons.push(`账号 #${accountId} 已不存在`)
+        continue
+      }
+      if (latest.role !== 'STAFF') {
+        skippedReasons.push(`账号 ${latest.loginName} 当前角色已变更为 ${latest.role}，未做覆盖`)
+        continue
+      }
+
+      const shouldAssign = selectedSet.has(accountId)
+      const nextStallIds = shouldAssign
+        ? Array.from(new Set([...latest.stallIds, targetStallId]))
+        : latest.stallIds.filter((sid) => sid !== targetStallId)
+
+      const unchanged =
+        nextStallIds.length === latest.stallIds.length &&
+        nextStallIds.every((id) => latest.stallIds.includes(id))
+      if (unchanged) continue
+
+      await adminApi.updateAccount(latest.id, {
+        role: latest.role,
+        enabled: latest.enabled,
         stallIds: nextStallIds,
       })
+      updatedCount += 1
     }
-    feedback.value = {
-      type: 'success',
-      text: `已更新档口「${managerTargetStall.value.name}」的关联负责人（同步更新 ${changedAccounts.length} 个 STAFF 账号权限）`,
-    }
+
     managerDialogVisible.value = false
-    await loadData()
+    if (skippedReasons.length > 0) {
+      feedback.value = {
+        type: 'warning',
+        text: `已更新 ${updatedCount} 个 STAFF 账号的档口授权；跳过 ${skippedReasons.length} 项（${skippedReasons.join('；')}）`,
+      }
+    } else {
+      feedback.value = {
+        type: 'success',
+        text: `已更新档口「${managerTargetStall.value.name}」的关联负责人（同步更新 ${updatedCount} 个 STAFF 账号，保留最新启用状态与已有其他档口授权）`,
+      }
+    }
+    await loadData(true)
   } catch (err) {
-    feedback.value = { type: 'error', text: formatErr(err, '更新档口负责人关联失败') }
+    managerDialogError.value = formatErr(err, '更新档口负责人关联失败')
   } finally {
     savingManagers.value = false
   }
 }
 
-onMounted(loadData)
+onMounted(() => loadData())
 </script>
 
 <template>
@@ -226,7 +285,8 @@ onMounted(loadData)
         <el-input v-model="keyword" placeholder="搜索档口名或取餐位置" clearable style="width: 240px" />
       </div>
       <div class="filter-right">
-        <el-button :loading="loading" @click="loadData">刷新</el-button>
+        <el-button @click="router.push('/admin/accounts')">前往账号权限统一管理</el-button>
+        <el-button :loading="loading" @click="loadData()">刷新</el-button>
         <el-button type="primary" :disabled="canteens.length === 0" @click="openCreate">
           新增档口
         </el-button>
@@ -321,15 +381,20 @@ onMounted(loadData)
     </el-dialog>
 
     <!-- 关联档口负责人弹窗 -->
-    <el-dialog v-model="managerDialogVisible" title="关联档口负责人（STAFF 权限范围）" width="480px">
-      <div v-if="managerTargetStall" class="manager-dialog-body">
+    <el-dialog v-model="managerDialogVisible" title="关联档口负责人（STAFF 权限范围）" width="500px">
+      <div v-if="managerTargetStall" v-loading="loadingManagers" class="manager-dialog-body">
         <div class="target-stall-box">
-          <strong>#{{ managerTargetStall.id }} {{ managerTargetStall.name }}</strong>
-          <span>{{ managerTargetStall.pickupLocation }}</span>
+          <div>
+            <strong>#{{ managerTargetStall.id }} {{ managerTargetStall.name }}</strong>
+            <span class="target-loc">{{ managerTargetStall.pickupLocation }}</span>
+          </div>
+          <el-button link type="primary" size="small" @click="managerDialogVisible = false; router.push('/admin/accounts')">
+            在账号权限页管理 →
+          </el-button>
         </div>
 
         <el-form label-position="top">
-          <el-form-item label="选择负责该档口的 STAFF 账号（可多选）">
+          <el-form-item label="选择负责该档口的 STAFF 账号（可多选，仅调整本档口绑定）">
             <el-select
               v-model="selectedManagerIds"
               multiple
@@ -347,13 +412,26 @@ onMounted(loadData)
           </el-form-item>
         </el-form>
 
+        <el-alert
+          v-if="managerDialogError"
+          :title="managerDialogError"
+          type="error"
+          show-icon
+          :closable="false"
+        />
+
         <p class="manager-note">
-          说明：按 OpenAPI 契约，档口负责人关系存储在 STAFF 账号的授权档口列表（<code>stallIds</code>）中；缩减权限将立即失效该账号原有服务端会话。
+          安全说明：保存前将重新分页获取最新账号状态，严格保留目标账号最新的角色（<code>role</code>）、启停状态（<code>enabled</code>）与其他已授权档口，仅增删本档口绑定；如需修改账号启用状态或角色，请前往「账号与权限」。
         </p>
       </div>
       <template #footer>
         <el-button @click="managerDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="savingManagers" @click="saveManagers">
+        <el-button
+          type="primary"
+          :loading="savingManagers"
+          :disabled="loadingManagers"
+          @click="saveManagers"
+        >
           保存负责人关联
         </el-button>
       </template>
@@ -423,7 +501,8 @@ onMounted(loadData)
   font-size: 13px;
 }
 
-.target-stall-box span {
+.target-loc {
+  margin-left: 8px;
   color: #64748b;
   font-size: 12px;
 }

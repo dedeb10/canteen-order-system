@@ -43,7 +43,8 @@ function handleBack() {
 async function handleLogout() {
   loggingOut.value = true
   try {
-    await session.logout()
+    const loggedOut = await session.logout()
+    if (!loggedOut) return
     showAccountSheet.value = false
     if (route.meta.roles && route.meta.roles.length > 0) {
       await router.replace('/student')
@@ -104,6 +105,10 @@ onMounted(() => {
       </header>
 
       <main class="student-content" :class="{ 'has-tabbar': !isSubPage }">
+        <div v-if="session.logoutError && !showAccountSheet" class="logout-error-bar" role="alert">
+          <span>{{ session.logoutError }}</span>
+          <button type="button" class="logout-error-close" @click="session.clearLogoutError()">×</button>
+        </div>
         <router-view />
       </main>
 
@@ -159,6 +164,10 @@ onMounted(() => {
                 当前身份：{{ ROLE_LABELS[session.account.role] }} · 服务端 Session 有效
               </div>
             </div>
+          </div>
+
+          <div v-if="session.logoutError" class="sheet-error" role="alert">
+            {{ session.logoutError }}
           </div>
 
           <div class="sheet-actions">
@@ -507,6 +516,38 @@ onMounted(() => {
   border-color: #fecaca;
   background: #fef2f2;
   color: #b91c1c;
+}
+
+.sheet-error {
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.logout-error-bar {
+  margin: 10px 12px 0;
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.logout-error-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  cursor: pointer;
 }
 
 @media (max-width: 430px) {

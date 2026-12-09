@@ -143,7 +143,7 @@ describe('M1 Business Flows: Student Menu & Admin Canteen / Stall / Dish / Daily
       variants: editedDish.variants.map((v, i) => (i === 1 ? { ...v, enabled: false } : v)),
     })
 
-    // 添加第一个规格到当日菜单（先暂存待发布 onSale: false）
+    // 添加第一个规格到当日菜单（初始为已停售 onSale: false）
     const stagedItem = await adminApi.createMenuItem('7', {
       serviceDate: DEFAULT_SERVICE_DATE,
       variantId: editedDish.variants[0].id,
@@ -153,21 +153,19 @@ describe('M1 Business Flows: Student Menu & Admin Canteen / Stall / Dish / Daily
     })
     expect(stagedItem.onSale).toBe(false)
 
-    // 挂载每日菜单管理页，验证状态为「部分发布」，点击一键发布当日菜单
+    // 挂载每日菜单管理页：不展示伪整日「发布当日菜单」按钮，通过单项「启售」按钮启售该菜品
     const { wrapper: dailyMenuView } = await mountAppAt('/admin/daily-menu')
     expect(dailyMenuView.text()).toContain('招牌黑椒牛柳炒饭')
-    expect(dailyMenuView.text()).toContain('部分发布')
+    expect(dailyMenuView.text()).not.toContain('发布当日菜单')
 
-    const publishBtn = dailyMenuView
+    const enableBtn = dailyMenuView
       .findAll('button')
-      .find((b) => b.text().includes('发布当日菜单'))
-    expect(publishBtn).toBeTruthy()
-    await publishBtn!.trigger('click')
+      .find((b) => b.text().trim() === '启售')
+    expect(enableBtn).toBeTruthy()
+    await enableBtn!.trigger('click')
     await flushPromises()
 
-    expect(dailyMenuView.text()).toContain('已全部发布')
-
-    // 校验公开菜单接口已返回该已发布菜品且状态 onSale: true
+    // 校验公开菜单接口已返回该单项启售菜品且状态 onSale: true
     const studentMenu = await publicApi.getMenu('7', DEFAULT_SERVICE_DATE, { keyword: '黑椒牛柳' })
     expect(studentMenu).toHaveLength(1)
     expect(studentMenu[0].unitPriceFen).toBe(1850)

@@ -33,16 +33,12 @@ const safeRedirect = computed(() => {
 function validate(): boolean {
   fieldErrors.loginName = ''
   fieldErrors.password = ''
-  const name = form.loginName.trim()
-  if (!name) {
+  // 登录校验以 OpenAPI v0.2.0 与后端实际规则为准：仅保留必要非空校验，不限制最小长度，不改写账号与密码
+  if (!form.loginName || !form.loginName.trim()) {
     fieldErrors.loginName = '请输入档口员工或管理员登录名'
-  } else if (name.length < 3) {
-    fieldErrors.loginName = '登录名至少 3 位字符'
   }
   if (!form.password) {
     fieldErrors.password = '请输入密码'
-  } else if (form.password.length < 6) {
-    fieldErrors.password = '密码至少 6 位'
   }
   return !fieldErrors.loginName && !fieldErrors.password
 }
@@ -80,7 +76,8 @@ function fillDemo(loginName: string) {
 }
 
 async function logoutAndRetry() {
-  await session.logout()
+  const loggedOut = await session.logout()
+  if (!loggedOut) return
   studentBlockedNotice.value = ''
   form.password = ''
 }
@@ -107,6 +104,11 @@ onMounted(async () => {
       <div v-if="session.sessionNotice" class="kds-alert warn" role="status">
         <span>{{ session.sessionNotice }}</span>
         <button type="button" class="close-btn" @click="session.clearNotice()">×</button>
+      </div>
+
+      <div v-if="session.logoutError" class="kds-alert err" role="alert">
+        <span>{{ session.logoutError }}</span>
+        <button type="button" class="close-btn" @click="session.clearLogoutError()">×</button>
       </div>
 
       <div v-if="studentBlockedNotice" class="kds-alert err" role="alert">
@@ -146,7 +148,7 @@ onMounted(async () => {
             v-model="form.password"
             type="password"
             autocomplete="current-password"
-            placeholder="请输入 6 位以上登录密码"
+            placeholder="请输入登录密码"
             class="kds-input"
             :class="{ invalid: Boolean(fieldErrors.password) }"
             @input="fieldErrors.password = ''"

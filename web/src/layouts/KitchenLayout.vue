@@ -43,9 +43,11 @@ async function toggleFullscreen() {
 async function handleLogout() {
   loggingOut.value = true
   try {
-    kitchen.resetStalls()
-    await session.logout()
-    await router.replace('/kitchen/login')
+    const loggedOut = await session.logout()
+    if (loggedOut) {
+      kitchen.resetStalls()
+      await router.replace('/kitchen/login')
+    }
   } finally {
     loggingOut.value = false
   }
@@ -196,6 +198,10 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="kds-main">
+      <div v-if="session.logoutError" class="kds-logout-alert" role="alert">
+        <span>{{ session.logoutError }}</span>
+        <button type="button" class="kds-alert-close" @click="session.clearLogoutError()">×</button>
+      </div>
       <router-view />
     </main>
   </div>
@@ -506,6 +512,29 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+.kds-logout-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.18);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.kds-alert-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  cursor: pointer;
 }
 
 @media (max-width: 1400px) {

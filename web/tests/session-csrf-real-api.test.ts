@@ -89,7 +89,7 @@ describe('Real HTTP Session Cookie + CSRF transport (without contract mock)', ()
       }
 
       if (method === 'POST' && url === '/auth/logout') {
-        return makeResponse(config, 200, { code: 1, msg: 'ok', data: null })
+        return makeResponse(config, 200, { code: 1, msg: 'ok', data: { loggedOut: true } })
       }
 
       if (method === 'GET' && url === '/stalls/7/menu') {

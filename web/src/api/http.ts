@@ -33,20 +33,57 @@ export class ApiError extends Error {
   }
 }
 
-let csrfTokenCache: string | null = null
-let csrfInflight: Promise<string> | null = null
-let unauthorizedHandler: (() => void) | null = null
-
-export function setCsrfToken(token: string | null): void {
-  csrfTokenCache = token
+export interface ExtendedAxiosRequestConfig extends AxiosRequestConfig {
+  /** 静默检查登录态（如匿名页调用 GET /auth/me）时跳过 401 自动跳转 */
+  skipUnauthorizedHandler?: boolean
+  /** 业务组件自行处理 403 提示时跳过全局 403 通知 */
+  skipForbiddenHandler?: boolean
 }
 
-export function getCsrfTokenCache(): string | null {
-  return csrfTokenCache
+export type UnauthorizedHandler = (error: ApiError, requestUrl?: string) => void
+export type ForbiddenHandler = (error: ApiError, requestUrl?: string) => void
+
+interface ClientCsrfState {
+  token: string | null
+  inflight: Promise<string> | null
 }
 
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
+const csrfStates = new WeakMap<AxiosInstance, ClientCsrfState>()
+let primaryClientRef: AxiosInstance | null = null
+let unauthorizedHandler: UnauthorizedHandler | null = null
+let forbiddenHandler: ForbiddenHandler | null = null
+
+function getClientState(client: AxiosInstance): ClientCsrfState {
+  let state = csrfStates.get(client)
+  if (!state) {
+    state = { token: null, inflight: null }
+    csrfStates.set(client, state)
+  }
+  return state
+}
+
+export function setPrimaryHttpClient(client: AxiosInstance | null): void {
+  primaryClientRef = client
+}
+
+export function setCsrfToken(token: string | null, client?: AxiosInstance): void {
+  const target = client ?? primaryClientRef
+  if (!target) return
+  getClientState(target).token = token
+}
+
+export function getCsrfTokenCache(client?: AxiosInstance): string | null {
+  const target = client ?? primaryClientRef
+  if (!target) return null
+  return getClientState(target).token
+}
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler
+}
+
+export function setForbiddenHandler(handler: ForbiddenHandler | null): void {
+  forbiddenHandler = handler
 }
 
 export function isMutationMethod(method?: string): boolean {
@@ -57,6 +94,9 @@ export function isMutationMethod(method?: string): boolean {
 export function createHttpClient(options?: {
   baseURL?: string
   adapter?: AxiosAdapter
+  isPrimary?: boolean
+  /** 仅用于 M2–M4 演示 Mock 实例，避免演示接口干扰真实会话态 */
+  suppressGlobalAuthHandlers?: boolean
 }): AxiosInstance {
   const client = axios.create({
     baseURL: options?.baseURL ?? (import.meta.env.VITE_API_BASE_URL || '/api/v1'),
@@ -68,6 +108,10 @@ export function createHttpClient(options?: {
     },
   })
 
+  if (options?.isPrimary || !primaryClientRef) {
+    primaryClientRef = client
+  }
+
   // 除 GET/HEAD 外，所有请求（含 POST /student/slot-offers 和 /auth/login）均须携带 X-CSRF-Token
   client.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
     if (isMutationMethod(config.method)) {
@@ -76,6 +120,26 @@ export function createHttpClient(options?: {
     }
     return config
   })
+
+  function handleAuthStatus(
+    status: number,
+    apiErr: ApiError,
+    reqCfg?: ExtendedAxiosRequestConfig,
+  ) {
+    const state = getClientState(client)
+    if (status === 401) {
+      state.token = null
+      if (!options?.suppressGlobalAuthHandlers && !reqCfg?.skipUnauthorizedHandler) {
+        unauthorizedHandler?.(apiErr, reqCfg?.url)
+      }
+    } else if (status === 403) {
+      // CSRF 失效或权限变化时清空当前实例 CSRF 缓存，确保下次写请求重新领取
+      state.token = null
+      if (!options?.suppressGlobalAuthHandlers && !reqCfg?.skipForbiddenHandler) {
+        forbiddenHandler?.(apiErr, reqCfg?.url)
+      }
+    }
+  }
 
   client.interceptors.response.use(
     (response) => {
@@ -88,13 +152,15 @@ export function createHttpClient(options?: {
           }
         }
         const errData = (payload.data || {}) as Partial<ApiErrorData>
-        throw new ApiError({
+        const apiErr = new ApiError({
           message: payload.msg || '业务处理失败',
           httpStatus: response.status,
           reason: errData.reason || 'INVALID_INPUT',
           alternativeSlotIds: errData.alternativeSlotIds,
           currentState: errData.currentState,
         })
+        handleAuthStatus(response.status, apiErr, response.config as ExtendedAxiosRequestConfig)
+        throw apiErr
       }
       return response
     },
@@ -108,14 +174,7 @@ export function createHttpClient(options?: {
         const body = axiosErr.response?.data as
           | { code?: number; msg?: string; data?: Partial<ApiErrorData> }
           | undefined
-
-        if (status === 401) {
-          csrfTokenCache = null
-          unauthorizedHandler?.()
-        } else if (status === 403) {
-          // CSRF 失效或权限变化时清空本地 CSRF 缓存，确保下次写请求重新领取
-          csrfTokenCache = null
-        }
+        const reqCfg = axiosErr.config as ExtendedAxiosRequestConfig | undefined
 
         const reason =
           body?.data?.reason ||
@@ -127,15 +186,17 @@ export function createHttpClient(options?: {
                 ? 'NOT_FOUND'
                 : 'NETWORK_ERROR')
 
-        return Promise.reject(
-          new ApiError({
-            message: body?.msg || axiosErr.message || '网络请求失败',
-            httpStatus: status,
-            reason,
-            alternativeSlotIds: body?.data?.alternativeSlotIds,
-            currentState: body?.data?.currentState,
-          }),
-        )
+        const apiErr = new ApiError({
+          message: body?.msg || axiosErr.message || '网络请求失败',
+          httpStatus: status,
+          reason,
+          alternativeSlotIds: body?.data?.alternativeSlotIds,
+          currentState: body?.data?.currentState,
+        })
+
+        handleAuthStatus(status, apiErr, reqCfg)
+
+        return Promise.reject(apiErr)
       }
       return Promise.reject(
         new ApiError({
@@ -151,31 +212,35 @@ export function createHttpClient(options?: {
 }
 
 export async function ensureCsrfToken(client: AxiosInstance, forceRefresh = false): Promise<string> {
-  if (!forceRefresh && csrfTokenCache) {
-    return csrfTokenCache
+  const state = getClientState(client)
+  if (!forceRefresh && state.token) {
+    return state.token
   }
-  if (!forceRefresh && csrfInflight) {
-    return csrfInflight
+  if (!forceRefresh && state.inflight) {
+    return state.inflight
   }
 
-  csrfInflight = client
+  state.inflight = client
     .get<{ token: string }>('/auth/csrf')
     .then((res) => {
       const token = (res.data as unknown as { token: string }).token
-      csrfTokenCache = token
+      state.token = token
       return token
     })
     .finally(() => {
-      csrfInflight = null
+      state.inflight = null
     })
 
-  return csrfInflight
+  return state.inflight
 }
 
 /**
  * 强类型请求解包辅助函数：经响应拦截器解包后，response.data 即为契约中的 data 字段。
  */
-export async function requestData<T>(client: AxiosInstance, config: AxiosRequestConfig): Promise<T> {
+export async function requestData<T>(
+  client: AxiosInstance,
+  config: ExtendedAxiosRequestConfig,
+): Promise<T> {
   const res = await client.request<T>(config)
   return res.data
 }

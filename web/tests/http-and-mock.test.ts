@@ -19,9 +19,58 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     resetMockState()
   })
 
+  it('requires login on protected endpoints and enforces role / stall boundaries (401 / 403)', async () => {
+    // 未登录访问公开目录允许，访问受保护接口返回 401 LOGIN_REQUIRED
+    const canteens = await publicApi.listCanteens()
+    expect(canteens.length).toBeGreaterThan(0)
+
+    await expect(authApi.me({ silent: true })).rejects.toMatchObject({
+      httpStatus: 401,
+      reason: 'LOGIN_REQUIRED',
+    })
+    await expect(studentApi.myOrders()).rejects.toMatchObject({
+      httpStatus: 401,
+      reason: 'LOGIN_REQUIRED',
+    })
+    await expect(adminApi.listCanteens()).rejects.toMatchObject({
+      httpStatus: 401,
+      reason: 'LOGIN_REQUIRED',
+    })
+
+    // 学生账号访问管理端和后厨接口必须 403 SCOPE_DENIED
+    await authApi.login('student01', '123456')
+    await expect(adminApi.listCanteens()).rejects.toMatchObject({
+      httpStatus: 403,
+      reason: 'SCOPE_DENIED',
+    })
+    await expect(kitchenApi.getBoard('7', DEFAULT_SERVICE_DATE)).rejects.toMatchObject({
+      httpStatus: 403,
+      reason: 'SCOPE_DENIED',
+    })
+
+    // STAFF 账号只能访问已授权档口 (#7/#8)，访问未授权档口 (#9) 或 ADMIN 专属接口必须 403
+    await authApi.login('staff01', '123456')
+    const dishes7 = await adminApi.listDishes('7')
+    expect(dishes7.length).toBeGreaterThan(0)
+    await expect(adminApi.listDishes('9')).rejects.toMatchObject({
+      httpStatus: 403,
+      reason: 'SCOPE_DENIED',
+    })
+    await expect(adminApi.listCanteens()).rejects.toMatchObject({
+      httpStatus: 403,
+      reason: 'SCOPE_DENIED',
+    })
+    await expect(adminApi.listAccounts()).rejects.toMatchObject({
+      httpStatus: 403,
+      reason: 'SCOPE_DENIED',
+    })
+  })
+
   it('enables Session Cookie credentials and auto-injects X-CSRF-Token on POST', async () => {
     expect(http.defaults.withCredentials).toBe(true)
     expect(getCsrfTokenCache()).toBeNull()
+
+    await authApi.login('student01', '123456')
 
     const offers = await studentApi.slotOffers({
       stallId: '7',
@@ -38,6 +87,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('reproduces shared order example (stall 7, slot 31, item 81, 2x1200=2400 fen) with OpenAPI fields', async () => {
+    await authApi.login('student01', '123456')
+
     const order = await studentApi.createOrder(
       {
         stallId: '7',
@@ -56,7 +107,6 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(Array.isArray(order.payments)).toBe(true)
     expect(Array.isArray(order.refunds)).toBe(true)
 
-    // 同一幂等键 + 相同内容重试返回同一订单
     const retry = await studentApi.createOrder(
       {
         stallId: '7',
@@ -75,6 +125,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(menuToday.length).toBeGreaterThan(0)
     expect(menuOther).toEqual([])
 
+    await authApi.login('student01', '123456')
     const offersToday = await studentApi.slotOffers({
       stallId: '7',
       serviceDate: DEFAULT_SERVICE_DATE,
@@ -89,9 +140,12 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(offersToday.every((o) => o.slot.serviceDate === DEFAULT_SERVICE_DATE)).toBe(true)
     expect(offersOther).toEqual([])
 
+    await authApi.login('admin01', '123456')
     const boardToday = await kitchenApi.getBoard('7', DEFAULT_SERVICE_DATE)
     const boardOther = await kitchenApi.getBoard('7', OTHER_DATE)
-    expect(boardToday.counts.pending + boardToday.counts.preparing + boardToday.counts.ready).toBeGreaterThan(0)
+    expect(
+      boardToday.counts.pending + boardToday.counts.preparing + boardToday.counts.ready,
+    ).toBeGreaterThan(0)
     expect(boardOther.counts).toEqual({ pending: 0, preparing: 0, ready: 0 })
     expect(boardOther.pending).toEqual([])
     expect(boardOther.preparing).toEqual([])
@@ -125,6 +179,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
 
   // D2 回归（重点复验：非法数量）
   it('[D2] rejects non-integer, zero or negative quantities without mutating Mock state', async () => {
+    await authApi.login('student01', '123456')
     const beforeOrders = await studentApi.myOrders()
     const beforeItem = await publicApi.getMenuItem('81')
 
@@ -178,9 +233,9 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
 
   // D2 回归（重点复验：跨档口下单与跨供餐日归属校验）
   it('[D2] rejects cross-stall slot, cross-stall menuItem and cross-date order submission', async () => {
+    await authApi.login('student01', '123456')
     const beforeOrders = await studentApi.myOrders()
 
-    // 档口 "8" 提交档口 "7" 的时段 "31"
     await expect(
       studentApi.createOrder(
         {
@@ -192,7 +247,6 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       ),
     ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
 
-    // 档口 "7" 提交档口 "8" 的菜单项 "85"
     await expect(
       studentApi.createOrder(
         {
@@ -204,7 +258,6 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       ),
     ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
 
-    // 试算接口同样拦截跨档口菜品
     await expect(
       studentApi.slotOffers({
         stallId: '8',
@@ -213,7 +266,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       }),
     ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
 
-    // 跨供餐日校验：为 2026-12-08 新增档口 7 时段后，用 2026-12-07 的菜单项 81 下单必须拦截
+    await authApi.login('staff01', '123456')
     const tomorrowSlot = await adminApi.createSlot('7', {
       serviceDate: OTHER_DATE,
       startAt: `${OTHER_DATE}T12:00:00+08:00`,
@@ -221,6 +274,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       quota: 20,
       enabled: true,
     })
+
+    await authApi.login('student01', '123456')
     await expect(
       studentApi.createOrder(
         {
@@ -237,7 +292,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
 
   // D3 回归（重点复验：分页）
   it('[D3] enforces page and pageSize pagination across accounts, staff orders, payment exceptions and student orders', async () => {
-    // 支持 URL query string 直接传参（复现审计用例 GET /admin/accounts?page=1&pageSize=1）
+    await authApi.login('admin01', '123456')
+
     const accUrlRes = await http.get<PageResult<Account>>('/admin/accounts?page=1&pageSize=1')
     expect(accUrlRes.data.total).toBe(5)
     expect(accUrlRes.data.records).toHaveLength(1)
@@ -261,18 +317,20 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(exPage2.records).toHaveLength(1)
     expect(exPage2.records[0].paymentId).not.toBe(exPage1.records[0].paymentId)
 
-    const studentPage = await studentApi.myOrders({ page: 1, pageSize: 2 })
-    expect(studentPage.total).toBeGreaterThan(2)
-    expect(studentPage.records).toHaveLength(2)
-
     await expect(adminApi.listAccounts({ page: 0, pageSize: 10 })).rejects.toMatchObject({
       httpStatus: 400,
       reason: 'INVALID_INPUT',
     })
+
+    await authApi.login('student01', '123456')
+    const studentPage = await studentApi.myOrders({ page: 1, pageSize: 2 })
+    expect(studentPage.total).toBeGreaterThan(2)
+    expect(studentPage.records).toHaveLength(2)
   })
 
   // D3 回归（重点复验：预约配额冲突与 409 STATE_CHANGED 映射）
   it('[D3] returns 409 STATE_CHANGED when menuItem or slot quota is lowered below occupied, plus 409 booking quota conflicts', async () => {
+    await authApi.login('staff01', '123456')
     const items = await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)
     const item81 = items.find((m) => m.id === '81')!
     expect(item81.occupied).toBeGreaterThan(0)
@@ -300,7 +358,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       }),
     ).rejects.toMatchObject({ httpStatus: 409, reason: 'STATE_CHANGED' })
 
-    // 预约下单配额冲突：时段已满 (SLOT_FULL) 与菜品售罄 (MENU_UNAVAILABLE)
+    await authApi.login('student01', '123456')
     await expect(
       studentApi.createOrder(
         {
@@ -325,6 +383,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('supports student payment launch into KDS board and self-cancel before start', async () => {
+    await authApi.login('student01', '123456')
+
     const order = await studentApi.createOrder(
       {
         stallId: '7',
@@ -339,9 +399,11 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(launch.attempt.orderId).toBe(order.id)
     expect(launch.attempt.state).toBe('SUCCEEDED')
 
+    await authApi.login('staff01', '123456')
     const board = await kitchenApi.getBoard('7', DEFAULT_SERVICE_DATE)
     expect(board.pending.some((c) => c.id === order.id)).toBe(true)
 
+    await authApi.login('student01', '123456')
     const updated = await studentApi.getMyOrder(order.id)
     const cancelled = await studentApi.cancelMyOrder(updated.id, updated.version, 'idemp-cancel-01')
     expect(cancelled.state).toBe('CANCELLED')
@@ -349,6 +411,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('rejects duplicate menuItemId with 400 INVALID_INPUT', async () => {
+    await authApi.login('student01', '123456')
     await expect(
       studentApi.slotOffers({
         stallId: '7',
@@ -365,6 +428,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('returns 409 NO_PLAN with alternativeSlotIds when station is full', async () => {
+    await authApi.login('student01', '123456')
     try {
       await studentApi.createOrder(
         {
@@ -385,6 +449,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('returns 409 PRICE_CHANGED and 409 KEY_REUSED on contract conflicts', async () => {
+    await authApi.login('student01', '123456')
     await expect(
       studentApi.createOrder(
         {
@@ -418,6 +483,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('runs full KDS lifecycle: BATCH_HAS_HELD block, startBatch, markReady, lookupPickup, confirmPickup', async () => {
+    await authApi.login('staff01', '123456')
+
     await expect(kitchenApi.startBatch('7', '502', 1, 'idemp-b502')).rejects.toMatchObject({
       httpStatus: 409,
       reason: 'BATCH_HAS_HELD',
@@ -447,6 +514,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   })
 
   it('returns OpenAPI-compliant Metrics from GET /reports/overview', async () => {
+    await authApi.login('admin01', '123456')
     const overview = await adminApi.getOverview(DEFAULT_SERVICE_DATE, DEFAULT_SERVICE_DATE)
     expect(overview.total.orders).toBeGreaterThan(0)
     expect(overview.total.bookedQty).toBeGreaterThan(0)
@@ -455,13 +523,20 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     )
   })
 
-  it('refreshes CSRF token after login', async () => {
+  it('refreshes CSRF token after login and clears it after logout', async () => {
     const first = await authApi.getCsrf()
-    const account = await authApi.login('staff01', 'demo-pass')
+    const account = await authApi.login('staff01', '123456')
     const second = getCsrfTokenCache()
     expect(account.role).toBe('STAFF')
     expect(account.stallIds).toContain('7')
     expect(second).toBeTruthy()
     expect(second).not.toBe(first)
+
+    await authApi.logout()
+    expect(getCsrfTokenCache()).toBeNull()
+    await expect(authApi.me({ silent: true })).rejects.toMatchObject({
+      httpStatus: 401,
+      reason: 'LOGIN_REQUIRED',
+    })
   })
 })

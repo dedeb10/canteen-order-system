@@ -65,8 +65,9 @@ interface MockState {
   csrfSeq: number
   idSeq: number
   currentToken: string | null
-  currentAccount: Account | null
+  currentAccountId: string | null
   accounts: Account[]
+  passwords: Record<string, string>
   canteens: Canteen[]
   stalls: Stall[]
   stations: Station[]
@@ -80,17 +81,32 @@ interface MockState {
   idempotencyMap: Map<string, { fingerprint: string; result: unknown }>
 }
 
+export interface ContractMockOptions {
+  /** 是否在 Mock 适配器内强制校验登录态、角色与档口权限（纯 Mock / 测试默认 true；混合模式 M2–M4 演示为 false） */
+  enforceAuth?: boolean
+}
+
 function clone<T>(data: T): T {
   return JSON.parse(JSON.stringify(data)) as T
 }
 
+function createInitialPasswords(accounts: Account[]): Record<string, string> {
+  const map: Record<string, string> = {}
+  for (const acc of accounts) {
+    map[acc.loginName] = '123456'
+  }
+  return map
+}
+
 function createInitialState(): MockState {
+  const accounts = clone(SEED_ACCOUNTS)
   return {
     csrfSeq: 1,
     idSeq: 100,
     currentToken: null,
-    currentAccount: clone(SEED_ACCOUNTS[0]),
-    accounts: clone(SEED_ACCOUNTS),
+    currentAccountId: null,
+    accounts,
+    passwords: createInitialPasswords(accounts),
     canteens: clone(SEED_CANTEENS),
     stalls: clone(SEED_STALLS),
     stations: clone(SEED_STATIONS),
@@ -309,11 +325,75 @@ function generatePickupCode(seed: number): string {
   return String(100000 + ((seed * 7919 + 41231) % 900000))
 }
 
-export function createContractMockAdapter(): {
+export function createContractMockAdapter(options?: ContractMockOptions): {
   adapter: AxiosAdapter
   reset: () => void
+  invalidateSessionForAccount: (accountId: string) => void
 } {
+  const enforceAuth = options?.enforceAuth ?? true
   let state = createInitialState()
+
+  /**
+   * 模拟后端每次请求实时核对数据库中的账号启用态、角色与授权档口。
+   */
+  function resolveLiveAccount(): Account | null {
+    if (!state.currentAccountId) return null
+    const live = state.accounts.find((a) => a.id === state.currentAccountId)
+    if (!live || !live.enabled) {
+      state.currentAccountId = null
+      state.currentToken = null
+      return null
+    }
+    return live
+  }
+
+  function guardRoles(
+    config: InternalAxiosRequestConfig,
+    allowedRoles: Role[],
+  ): { ok: true; account: Account | null } | { ok: false; rejection: Promise<never> } {
+    if (!enforceAuth) {
+      return { ok: true, account: resolveLiveAccount() }
+    }
+    const account = resolveLiveAccount()
+    if (!account) {
+      return {
+        ok: false,
+        rejection: buildErrorRejection(config, 401, '未登录或会话已失效，请先登录', {
+          reason: 'LOGIN_REQUIRED',
+        }),
+      }
+    }
+    if (!allowedRoles.includes(account.role)) {
+      return {
+        ok: false,
+        rejection: buildErrorRejection(config, 403, '当前角色无权访问该接口', {
+          reason: 'SCOPE_DENIED',
+        }),
+      }
+    }
+    return { ok: true, account }
+  }
+
+  function guardStallAccess(
+    config: InternalAxiosRequestConfig,
+    stallId: string,
+  ): { ok: true; account: Account | null } | { ok: false; rejection: Promise<never> } {
+    const roleCheck = guardRoles(config, ['STAFF', 'ADMIN'])
+    if (!roleCheck.ok) return roleCheck
+    if (
+      enforceAuth &&
+      roleCheck.account?.role === 'STAFF' &&
+      !roleCheck.account.stallIds.includes(stallId)
+    ) {
+      return {
+        ok: false,
+        rejection: buildErrorRejection(config, 403, `当前工作人员无权操作档口 #${stallId}`, {
+          reason: 'SCOPE_DENIED',
+        }),
+      }
+    }
+    return roleCheck
+  }
 
   const adapter: AxiosAdapter = async (config) => {
     const method = (config.method || 'GET').toUpperCase()
@@ -338,25 +418,44 @@ export function createContractMockAdapter(): {
 
     if (method === 'POST' && path === '/auth/login') {
       const body = parseJsonBody<{ loginName?: string; password?: string }>(config.data)
-      const matched = state.accounts.find((a) => a.loginName === body.loginName)
-      if (!matched || !body.password || !matched.enabled) {
-        return buildErrorRejection(config, 401, '账号或密码错误，或账号已禁用', {
+      const loginName = (body.loginName || '').trim()
+      const password = body.password || ''
+      if (!loginName || !password) {
+        return buildErrorRejection(config, 400, '请输入账号和密码', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const matched = state.accounts.find((a) => a.loginName === loginName)
+      if (!matched) {
+        return buildErrorRejection(config, 401, '账号或密码错误', {
           reason: 'LOGIN_REQUIRED',
         })
       }
-      state.currentAccount = clone(matched)
+      if (!matched.enabled) {
+        return buildErrorRejection(config, 401, '该账号已被禁用，请联系管理员', {
+          reason: 'LOGIN_REQUIRED',
+        })
+      }
+      const expectedPwd = state.passwords[matched.loginName]
+      if (password !== expectedPwd && !(expectedPwd === '123456' && password === 'demo-pass')) {
+        return buildErrorRejection(config, 401, '账号或密码错误', {
+          reason: 'LOGIN_REQUIRED',
+        })
+      }
+      state.currentAccountId = matched.id
       return buildSuccessResponse(config, matched)
     }
 
     if (method === 'GET' && path === '/auth/me') {
-      if (!state.currentAccount) {
+      const live = resolveLiveAccount()
+      if (!live) {
         return buildErrorRejection(config, 401, '未登录或会话已失效', { reason: 'LOGIN_REQUIRED' })
       }
-      return buildSuccessResponse(config, state.currentAccount)
+      return buildSuccessResponse(config, live)
     }
 
     if (method === 'POST' && path === '/auth/logout') {
-      state.currentAccount = null
+      state.currentAccountId = null
       state.currentToken = null
       return buildSuccessResponse(config, { loggedOut: true })
     }
@@ -416,6 +515,8 @@ export function createContractMockAdapter(): {
 
     // 3. 学生试算时段、下单、支付与取消
     if (method === 'POST' && path === '/student/slot-offers') {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const body = parseJsonBody<Cart>(config.data)
       if (
         !body.stallId ||
@@ -485,6 +586,8 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'POST' && path === '/student/orders') {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const body = parseJsonBody<CreateOrder>(config.data)
       if (
         !body.stallId ||
@@ -652,6 +755,8 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/student/orders') {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const paging = parsePagination(params)
       if (!paging.ok) {
         return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
@@ -665,6 +770,8 @@ export function createContractMockAdapter(): {
 
     const myOrderMatch = path.match(/^\/student\/orders\/([^/]+)$/)
     if (method === 'GET' && myOrderMatch) {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const order = state.orders.find((o) => o.id === myOrderMatch[1])
       if (!order) {
         return buildErrorRejection(config, 404, '订单不存在', { reason: 'NOT_FOUND' })
@@ -674,6 +781,8 @@ export function createContractMockAdapter(): {
 
     const cancelMatch = path.match(/^\/student\/orders\/([^/]+)\/cancel$/)
     if (method === 'POST' && cancelMatch) {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const order = state.orders.find((o) => o.id === cancelMatch[1])
       const body = parseJsonBody<{ version?: number }>(config.data)
       if (!order) {
@@ -723,6 +832,8 @@ export function createContractMockAdapter(): {
 
     const payCreateMatch = path.match(/^\/student\/orders\/([^/]+)\/payments$/)
     if (method === 'POST' && payCreateMatch) {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const order = state.orders.find((o) => o.id === payCreateMatch[1])
       const body = parseJsonBody<{ channel?: PaymentChannel }>(config.data)
       if (!order) {
@@ -788,6 +899,8 @@ export function createContractMockAdapter(): {
 
     const payGetMatch = path.match(/^\/student\/orders\/([^/]+)\/payments\/([^/]+)$/)
     if (method === 'GET' && payGetMatch) {
+      const auth = guardRoles(config, ['STUDENT'])
+      if (!auth.ok) return auth.rejection
       const order = state.orders.find((o) => o.id === payGetMatch[1])
       const pay = order?.payments.find((p) => p.id === payGetMatch[2])
       if (!pay) {
@@ -800,6 +913,8 @@ export function createContractMockAdapter(): {
     const boardMatch = path.match(/^\/staff\/stalls\/([^/]+)\/board$/)
     if (method === 'GET' && boardMatch) {
       const stallId = boardMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const serviceDate = params.serviceDate
       if (!isIsoDate(serviceDate)) {
         return buildErrorRejection(config, 400, '缺少或无效的供餐日期 serviceDate', {
@@ -854,6 +969,8 @@ export function createContractMockAdapter(): {
 
     const startBatchMatch = path.match(/^\/staff\/stalls\/([^/]+)\/batches\/([^/]+)\/start$/)
     if (method === 'POST' && startBatchMatch) {
+      const auth = guardStallAccess(config, startBatchMatch[1])
+      if (!auth.ok) return auth.rejection
       const batchId = startBatchMatch[2]
       const body = parseJsonBody<{ version?: number }>(config.data)
       const batch = state.batches.find((b) => b.id === batchId)
@@ -892,6 +1009,8 @@ export function createContractMockAdapter(): {
     const markReadyMatch = path.match(/^\/staff\/stalls\/([^/]+)\/orders\/([^/]+)\/ready$/)
     if (method === 'POST' && markReadyMatch) {
       const stallId = markReadyMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const orderId = markReadyMatch[2]
       const body = parseJsonBody<{ version?: number }>(config.data)
       const order = state.orders.find((o) => o.id === orderId && o.stallId === stallId)
@@ -950,6 +1069,8 @@ export function createContractMockAdapter(): {
     const pickupLookupMatch = path.match(/^\/staff\/stalls\/([^/]+)\/pickup\/lookup$/)
     if (method === 'POST' && pickupLookupMatch) {
       const stallId = pickupLookupMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const body = parseJsonBody<PickupLookup>(config.data)
       const code = (body.code || '').trim()
       const order = state.orders.find(
@@ -975,6 +1096,8 @@ export function createContractMockAdapter(): {
     const pickupConfirmMatch = path.match(/^\/staff\/stalls\/([^/]+)\/pickup\/confirm$/)
     if (method === 'POST' && pickupConfirmMatch) {
       const stallId = pickupConfirmMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const body = parseJsonBody<PickupConfirm>(config.data)
       const order = state.orders.find((o) => o.id === body.orderId && o.stallId === stallId)
       if (!order) {
@@ -1015,11 +1138,13 @@ export function createContractMockAdapter(): {
 
     const staffOrdersMatch = path.match(/^\/staff\/stalls\/([^/]+)\/orders$/)
     if (method === 'GET' && staffOrdersMatch) {
+      const stallId = staffOrdersMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const paging = parsePagination(params)
       if (!paging.ok) {
         return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
       }
-      const stallId = staffOrdersMatch[1]
       const serviceDateFilter = params.serviceDate ? String(params.serviceDate) : ''
       if (serviceDateFilter && !isIsoDate(serviceDateFilter)) {
         return buildErrorRejection(config, 400, 'serviceDate 格式无效', { reason: 'INVALID_INPUT' })
@@ -1040,6 +1165,8 @@ export function createContractMockAdapter(): {
 
     // 5. 管理端报表、基础主数据、菜单、时段、工位、异常资金与账号
     if (method === 'GET' && path === '/reports/overview') {
+      const auth = guardRoles(config, ['STAFF', 'ADMIN'])
+      if (!auth.ok) return auth.rejection
       const rangeStart = params.startDate
       const rangeEnd = params.endDate
       if (!isIsoDate(rangeStart) || !isIsoDate(rangeEnd) || rangeStart > rangeEnd) {
@@ -1048,6 +1175,16 @@ export function createContractMockAdapter(): {
         })
       }
       const stallFilter = params.stallId ? String(params.stallId) : ''
+      if (
+        enforceAuth &&
+        auth.account?.role === 'STAFF' &&
+        stallFilter &&
+        !auth.account.stallIds.includes(stallFilter)
+      ) {
+        return buildErrorRejection(config, 403, '无权查看未授权档口统计', {
+          reason: 'SCOPE_DENIED',
+        })
+      }
 
       // 仅当统计区间覆盖样例供餐日（2026-12-07）时返回该日统计；无数据日期返回空分组与全零指标
       const coversSampleDate = rangeStart <= SERVICE_DATE && rangeEnd >= SERVICE_DATE
@@ -1104,9 +1241,14 @@ export function createContractMockAdapter(): {
           ]
         : []
 
+      const roleScoped =
+        enforceAuth && auth.account?.role === 'STAFF'
+          ? baseByStall.filter((s) => auth.account!.stallIds.includes(s.stallId))
+          : baseByStall
+
       const filtered = stallFilter
-        ? baseByStall.filter((s) => s.stallId === stallFilter)
-        : baseByStall
+        ? roleScoped.filter((s) => s.stallId === stallFilter)
+        : roleScoped
 
       const total = filtered.reduce(
         (acc, cur) => ({
@@ -1139,14 +1281,21 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/admin/canteens') {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       return buildSuccessResponse(config, state.canteens)
     }
 
     if (method === 'POST' && path === '/admin/canteens') {
-      const body = parseJsonBody<{ name: string; enabled: boolean }>(config.data)
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
+      const body = parseJsonBody<{ name?: string; enabled?: boolean }>(config.data)
+      if (!body.name?.trim()) {
+        return buildErrorRejection(config, 400, '食堂名称不能为空', { reason: 'INVALID_INPUT' })
+      }
       const created: Canteen = {
         id: String(state.canteens.length + 1),
-        name: body.name,
+        name: body.name.trim(),
         enabled: body.enabled ?? true,
       }
       state.canteens.push(created)
@@ -1155,17 +1304,27 @@ export function createContractMockAdapter(): {
 
     const updateCanteenMatch = path.match(/^\/admin\/canteens\/([^/]+)$/)
     if (method === 'PUT' && updateCanteenMatch) {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const target = state.canteens.find((c) => c.id === updateCanteenMatch[1])
       if (!target) return buildErrorRejection(config, 404, '食堂不存在', { reason: 'NOT_FOUND' })
-      const body = parseJsonBody<{ name: string; enabled: boolean }>(config.data)
-      target.name = body.name
+      const body = parseJsonBody<{ name?: string; enabled: boolean }>(config.data)
+      if (!body.name?.trim()) {
+        return buildErrorRejection(config, 400, '食堂名称不能为空', { reason: 'INVALID_INPUT' })
+      }
+      target.name = body.name.trim()
       target.enabled = body.enabled
       return buildSuccessResponse(config, target)
     }
 
     const adminStallsMatch = path.match(/^\/admin\/canteens\/([^/]+)\/stalls$/)
     if (adminStallsMatch) {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const canteenId = adminStallsMatch[1]
+      if (!state.canteens.some((c) => c.id === canteenId)) {
+        return buildErrorRejection(config, 404, '所属食堂不存在', { reason: 'NOT_FOUND' })
+      }
       if (method === 'GET') {
         return buildSuccessResponse(
           config,
@@ -1173,14 +1332,19 @@ export function createContractMockAdapter(): {
         )
       }
       if (method === 'POST') {
-        const body = parseJsonBody<{ name: string; pickupLocation: string; enabled: boolean }>(
+        const body = parseJsonBody<{ name?: string; pickupLocation?: string; enabled?: boolean }>(
           config.data,
         )
+        if (!body.name?.trim() || !body.pickupLocation?.trim()) {
+          return buildErrorRejection(config, 400, '档口名称和取餐位置不能为空', {
+            reason: 'INVALID_INPUT',
+          })
+        }
         const created: Stall = {
           id: String(11 + state.stalls.length),
           canteenId,
-          name: body.name,
-          pickupLocation: body.pickupLocation,
+          name: body.name.trim(),
+          pickupLocation: body.pickupLocation.trim(),
           enabled: body.enabled ?? true,
         }
         state.stalls.push(created)
@@ -1190,15 +1354,22 @@ export function createContractMockAdapter(): {
 
     const adminStallUpdateMatch = path.match(/^\/admin\/canteens\/([^/]+)\/stalls\/([^/]+)$/)
     if (method === 'PUT' && adminStallUpdateMatch) {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const target = state.stalls.find(
         (s) => s.canteenId === adminStallUpdateMatch[1] && s.id === adminStallUpdateMatch[2],
       )
       if (!target) return buildErrorRejection(config, 404, '档口不存在', { reason: 'NOT_FOUND' })
-      const body = parseJsonBody<{ name: string; pickupLocation: string; enabled: boolean }>(
+      const body = parseJsonBody<{ name?: string; pickupLocation?: string; enabled: boolean }>(
         config.data,
       )
-      target.name = body.name
-      target.pickupLocation = body.pickupLocation
+      if (!body.name?.trim() || !body.pickupLocation?.trim()) {
+        return buildErrorRejection(config, 400, '档口名称和取餐位置不能为空', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      target.name = body.name.trim()
+      target.pickupLocation = body.pickupLocation.trim()
       target.enabled = body.enabled
       return buildSuccessResponse(config, target)
     }
@@ -1206,6 +1377,8 @@ export function createContractMockAdapter(): {
     const dishesMatch = path.match(/^\/staff\/stalls\/([^/]+)\/dishes$/)
     if (dishesMatch) {
       const stallId = dishesMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       if (method === 'GET') {
         return buildSuccessResponse(
           config,
@@ -1214,20 +1387,46 @@ export function createContractMockAdapter(): {
       }
       if (method === 'POST') {
         const body = parseJsonBody<{
-          name: string
-          category: string
-          description: string
-          imageUrl: string
-          variants: Omit<Variant, 'id'>[]
+          name?: string
+          category?: string
+          description?: string
+          imageUrl?: string
+          variants?: Omit<Variant, 'id'>[]
         }>(config.data)
+        if (
+          !body.name?.trim() ||
+          !body.category?.trim() ||
+          !Array.isArray(body.variants) ||
+          body.variants.length === 0
+        ) {
+          return buildErrorRejection(config, 400, '菜品名称、分类及至少一个制作规格为必填项', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        for (const v of body.variants) {
+          if (
+            !v.label?.trim() ||
+            !v.stationId ||
+            !isPositiveInt(v.maxBatchQty) ||
+            !isPositiveInt(v.batchMinutes)
+          ) {
+            return buildErrorRejection(config, 400, '制作规格名称、工位、每批上限与工时必须有效', {
+              reason: 'INVALID_INPUT',
+            })
+          }
+        }
         const created: Dish = {
           id: String(++state.idSeq),
           stallId,
-          name: body.name,
-          category: body.category,
-          description: body.description,
+          name: body.name.trim(),
+          category: body.category.trim(),
+          description: (body.description ?? '').trim(),
           imageUrl: body.imageUrl || '/images/dishes/egg-fried-rice.jpg',
-          variants: (body.variants || []).map((v) => ({ ...v, id: String(++state.idSeq) })),
+          variants: body.variants.map((v) => ({
+            ...v,
+            label: v.label.trim(),
+            id: String(++state.idSeq),
+          })),
         }
         state.dishes.push(created)
         return buildSuccessResponse(config, created)
@@ -1236,22 +1435,63 @@ export function createContractMockAdapter(): {
 
     const dishUpdateMatch = path.match(/^\/staff\/stalls\/([^/]+)\/dishes\/([^/]+)$/)
     if (method === 'PUT' && dishUpdateMatch) {
+      const stallId = dishUpdateMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const target = state.dishes.find(
-        (d) => d.stallId === dishUpdateMatch[1] && d.id === dishUpdateMatch[2],
+        (d) => d.stallId === stallId && d.id === dishUpdateMatch[2],
       )
       if (!target) return buildErrorRejection(config, 404, '菜品不存在', { reason: 'NOT_FOUND' })
-      const body = parseJsonBody<Partial<Dish>>(config.data)
-      if (body.name !== undefined) target.name = body.name
-      if (body.category !== undefined) target.category = body.category
-      if (body.description !== undefined) target.description = body.description
+      const body = parseJsonBody<{
+        name?: string
+        category?: string
+        description?: string
+        imageUrl?: string
+        variants?: Array<Omit<Variant, 'id'> & { id?: string }>
+      }>(config.data)
+      if (body.name !== undefined) {
+        if (!body.name.trim()) {
+          return buildErrorRejection(config, 400, '菜品名称不能为空', { reason: 'INVALID_INPUT' })
+        }
+        target.name = body.name.trim()
+      }
+      if (body.category !== undefined) target.category = body.category.trim()
+      if (body.description !== undefined) target.description = body.description.trim()
       if (body.imageUrl !== undefined) target.imageUrl = body.imageUrl
-      if (body.variants !== undefined) target.variants = body.variants
+      if (body.variants !== undefined) {
+        if (!Array.isArray(body.variants) || body.variants.length === 0) {
+          return buildErrorRejection(config, 400, '至少保留一个制作规格', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        target.variants = body.variants.map((v) => ({
+          id: v.id || String(++state.idSeq),
+          label: v.label.trim(),
+          stationId: v.stationId,
+          maxBatchQty: v.maxBatchQty,
+          batchMinutes: v.batchMinutes,
+          enabled: v.enabled,
+        }))
+      }
+      // 同步更新当日菜单项中的菜品展示信息（名称/分类/简介/图片/规格标签）
+      for (const m of state.menuItems) {
+        if (m.dishId === target.id) {
+          m.name = target.name
+          m.category = target.category
+          m.description = target.description
+          m.imageUrl = target.imageUrl
+          const matchedVar = target.variants.find((v) => v.id === m.variantId)
+          if (matchedVar) m.specLabel = matchedVar.label
+        }
+      }
       return buildSuccessResponse(config, target)
     }
 
     const menuItemsMatch = path.match(/^\/staff\/stalls\/([^/]+)\/menu-items$/)
     if (menuItemsMatch) {
       const stallId = menuItemsMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       if (method === 'GET') {
         const serviceDate = params.serviceDate
         if (!isIsoDate(serviceDate)) {
@@ -1272,19 +1512,52 @@ export function createContractMockAdapter(): {
           quota: number
           onSale: boolean
         }>(config.data)
-        const dish = state.dishes.find((d) => d.variants.some((v) => v.id === body.variantId))
+        if (
+          !isIsoDate(body.serviceDate) ||
+          !body.variantId ||
+          !isNonNegativeInt(body.unitPriceFen) ||
+          !isNonNegativeInt(body.quota)
+        ) {
+          return buildErrorRejection(config, 400, '供餐日、规格、整型分价格与配额参数无效', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        const duplicate = state.menuItems.find(
+          (m) =>
+            m.stallId === stallId &&
+            m.serviceDate === body.serviceDate &&
+            m.variantId === body.variantId,
+        )
+        if (duplicate) {
+          return buildErrorRejection(config, 409, '该规格已在指定供餐日菜单中配置，请直接编辑', {
+            reason: 'STATE_CHANGED',
+          })
+        }
+        const dish = state.dishes.find(
+          (d) => d.stallId === stallId && d.variants.some((v) => v.id === body.variantId),
+        )
         const variant = dish?.variants.find((v) => v.id === body.variantId)
+        if (!dish || !variant) {
+          return buildErrorRejection(config, 404, '未找到当前档口下的指定菜品规格', {
+            reason: 'NOT_FOUND',
+          })
+        }
+        if (!variant.enabled) {
+          return buildErrorRejection(config, 409, '已软停用的规格不可上架到每日菜单', {
+            reason: 'STATE_CHANGED',
+          })
+        }
         const created: MenuItem = {
           id: String(++state.idSeq),
           stallId,
           serviceDate: body.serviceDate,
-          dishId: dish?.id ?? '41',
+          dishId: dish.id,
           variantId: body.variantId,
-          name: dish?.name ?? '新上架菜品',
-          specLabel: variant?.label ?? '标准份',
-          category: dish?.category ?? '主食炒饭',
-          imageUrl: dish?.imageUrl ?? '/images/dishes/egg-fried-rice.jpg',
-          description: dish?.description ?? '',
+          name: dish.name,
+          specLabel: variant.label,
+          category: dish.category,
+          imageUrl: dish.imageUrl,
+          description: dish.description,
           unitPriceFen: body.unitPriceFen,
           quota: body.quota,
           occupied: 0,
@@ -1299,8 +1572,11 @@ export function createContractMockAdapter(): {
 
     const menuItemUpdateMatch = path.match(/^\/staff\/stalls\/([^/]+)\/menu-items\/([^/]+)$/)
     if (method === 'PUT' && menuItemUpdateMatch) {
+      const stallId = menuItemUpdateMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const target = state.menuItems.find(
-        (m) => m.stallId === menuItemUpdateMatch[1] && m.id === menuItemUpdateMatch[2],
+        (m) => m.stallId === stallId && m.id === menuItemUpdateMatch[2],
       )
       if (!target) return buildErrorRejection(config, 404, '每日菜单项不存在', { reason: 'NOT_FOUND' })
       const body = parseJsonBody<{
@@ -1339,6 +1615,8 @@ export function createContractMockAdapter(): {
     const slotsMatch = path.match(/^\/staff\/stalls\/([^/]+)\/slots$/)
     if (slotsMatch) {
       const stallId = slotsMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       if (method === 'GET') {
         const serviceDate = params.serviceDate
         if (!isIsoDate(serviceDate)) {
@@ -1378,6 +1656,8 @@ export function createContractMockAdapter(): {
 
     const slotUpdateMatch = path.match(/^\/staff\/stalls\/([^/]+)\/slots\/([^/]+)$/)
     if (method === 'PUT' && slotUpdateMatch) {
+      const auth = guardStallAccess(config, slotUpdateMatch[1])
+      if (!auth.ok) return auth.rejection
       const target = state.slots.find(
         (s) => s.stallId === slotUpdateMatch[1] && s.id === slotUpdateMatch[2],
       )
@@ -1425,6 +1705,8 @@ export function createContractMockAdapter(): {
     const stationsMatch = path.match(/^\/staff\/stalls\/([^/]+)\/stations$/)
     if (stationsMatch) {
       const stallId = stationsMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       if (method === 'GET') {
         return buildSuccessResponse(
           config,
@@ -1446,6 +1728,8 @@ export function createContractMockAdapter(): {
 
     const stationUpdateMatch = path.match(/^\/staff\/stalls\/([^/]+)\/stations\/([^/]+)$/)
     if (method === 'PUT' && stationUpdateMatch) {
+      const auth = guardStallAccess(config, stationUpdateMatch[1])
+      if (!auth.ok) return auth.rejection
       const target = state.stations.find(
         (s) => s.stallId === stationUpdateMatch[1] && s.id === stationUpdateMatch[2],
       )
@@ -1459,6 +1743,8 @@ export function createContractMockAdapter(): {
     const shiftsMatch = path.match(/^\/staff\/stalls\/([^/]+)\/shifts$/)
     if (shiftsMatch) {
       const stallId = shiftsMatch[1]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
       const stationIds = new Set(
         state.stations.filter((s) => s.stallId === stallId).map((s) => s.id),
       )
@@ -1495,6 +1781,8 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/admin/payment-exceptions') {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const paging = parsePagination(params)
       if (!paging.ok) {
         return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
@@ -1507,6 +1795,8 @@ export function createContractMockAdapter(): {
 
     const reconcileMatch = path.match(/^\/admin\/refunds\/([^/]+)\/reconcile$/)
     if (method === 'POST' && reconcileMatch) {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const refundId = reconcileMatch[1]
       const target = state.paymentExceptions.find((e) => e.refundId === refundId)
       if (!target) {
@@ -1523,6 +1813,8 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'GET' && path === '/admin/accounts') {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const paging = parsePagination(params)
       if (!paging.ok) {
         return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
@@ -1534,31 +1826,73 @@ export function createContractMockAdapter(): {
     }
 
     if (method === 'POST' && path === '/admin/accounts') {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const body = parseJsonBody<{
-        loginName: string
-        role: Role
-        initialPassword: string
-        stallIds: string[]
+        loginName?: string
+        role?: Role
+        initialPassword?: string
+        stallIds?: string[]
       }>(config.data)
+      const loginName = (body.loginName || '').trim()
+      const role = body.role
+      const stallIds = Array.isArray(body.stallIds) ? body.stallIds : []
+      if (!loginName || !body.initialPassword || !role) {
+        return buildErrorRejection(config, 400, '登录名、初始密码与角色均为必填项', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      if ((role === 'STUDENT' || role === 'ADMIN') && stallIds.length > 0) {
+        return buildErrorRejection(config, 400, '学生或平台管理员账号 stallIds 须为空数组', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      if (state.accounts.some((a) => a.loginName === loginName)) {
+        return buildErrorRejection(config, 409, `登录名 ${loginName} 已存在`, {
+          reason: 'STATE_CHANGED',
+        })
+      }
       const created: Account = {
         id: String(4000 + state.accounts.length),
-        loginName: body.loginName,
-        role: body.role,
-        stallIds: body.role === 'STAFF' ? body.stallIds : [],
+        loginName,
+        role,
+        stallIds: role === 'STAFF' ? [...new Set(stallIds)] : [],
         enabled: true,
       }
       state.accounts.push(created)
+      state.passwords[created.loginName] = body.initialPassword
       return buildSuccessResponse(config, created)
     }
 
     const accountUpdateMatch = path.match(/^\/admin\/accounts\/([^/]+)$/)
     if (method === 'PUT' && accountUpdateMatch) {
+      const auth = guardRoles(config, ['ADMIN'])
+      if (!auth.ok) return auth.rejection
       const target = state.accounts.find((a) => a.id === accountUpdateMatch[1])
       if (!target) return buildErrorRejection(config, 404, '账号不存在', { reason: 'NOT_FOUND' })
       const body = parseJsonBody<{ role: Role; enabled: boolean; stallIds: string[] }>(config.data)
+      const stallIds = Array.isArray(body.stallIds) ? [...new Set(body.stallIds)] : []
+      if ((body.role === 'STUDENT' || body.role === 'ADMIN') && stallIds.length > 0) {
+        return buildErrorRejection(config, 400, '学生或平台管理员账号 stallIds 须为空数组', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const roleChanged = target.role !== body.role
+      const disabledNow = target.enabled && !body.enabled
+      const stallsShrunk = target.stallIds.some((id) => !stallIds.includes(id))
+
       target.role = body.role
       target.enabled = body.enabled
-      target.stallIds = body.role === 'STAFF' ? body.stallIds : []
+      target.stallIds = body.role === 'STAFF' ? stallIds : []
+
+      // 模拟后端禁用/改权/缩减授权档口时立即失效目标账号 Session
+      if (
+        state.currentAccountId === target.id &&
+        (disabledNow || roleChanged || stallsShrunk)
+      ) {
+        state.currentAccountId = null
+        state.currentToken = null
+      }
       return buildSuccessResponse(config, target)
     }
 
@@ -1571,6 +1905,12 @@ export function createContractMockAdapter(): {
     adapter,
     reset: () => {
       state = createInitialState()
+    },
+    invalidateSessionForAccount: (accountId: string) => {
+      if (state.currentAccountId === accountId) {
+        state.currentAccountId = null
+        state.currentToken = null
+      }
     },
   }
 }

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
 import { useCartStore } from '@/stores/cart'
+import { useSessionStore } from '@/stores/session'
 import { formatFenToYuan } from '@/utils/format'
 
 const router = useRouter()
 const cart = useCartStore()
+const session = useSessionStore()
 </script>
 
 <template>
@@ -89,6 +91,13 @@ const cart = useCartStore()
           <span>预计应付金额</span>
           <strong class="total-amount tabular-nums">{{ formatFenToYuan(cart.totalFen) }}</strong>
         </div>
+      </div>
+
+      <div v-if="!session.isAuthenticated" class="login-tip-bar">
+        <span>预约提交订单前需先登录学生账号（浏览菜单与编辑购物车可免登录）</span>
+        <router-link to="/student/login?redirect=/student/checkout" class="login-tip-link">
+          立即登录
+        </router-link>
       </div>
 
       <div class="checkout-bar">
@@ -302,6 +311,25 @@ const cart = useCartStore()
   font-size: 19px;
   font-weight: 800;
   color: #d94816;
+}
+
+.login-tip-bar {
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  border-radius: 11px;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #9a3412;
+}
+
+.login-tip-link {
+  flex-shrink: 0;
+  color: #e85d26;
+  font-weight: 700;
 }
 
 .checkout-bar {

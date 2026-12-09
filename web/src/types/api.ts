@@ -117,6 +117,8 @@ export interface Variant {
   enabled: boolean
 }
 
+export type VariantInput = Omit<Variant, 'id'> & { id?: string }
+
 export interface Dish {
   id: string
   stallId: string

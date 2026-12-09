@@ -1,20 +1,24 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
-import { adminApi } from '@/api/client'
+import { adminApi, isFutureMockEnabled } from '@/api/client'
+import { loadAuthorizedStalls } from '@/composables/useAuthorizedStalls'
+import { useSessionStore } from '@/stores/session'
 import type { OrderState, StaffOrder, Stall } from '@/types/api'
 import {
-  DEFAULT_SERVICE_DATE,
   formatDateTimeHM,
   formatFenToYuan,
   formatTimeHM,
+  getDefaultServiceDate,
   ORDER_STATE_LABELS,
   PAYMENT_CHANNEL_LABELS,
   PAYMENT_STATE_LABELS,
   REFUND_STATE_LABELS,
 } from '@/utils/format'
 
+const session = useSessionStore()
 const stalls = ref<Stall[]>([])
-const selectedStallId = ref('7')
+const selectedStallId = ref('')
+const serviceDate = ref(getDefaultServiceDate(isFutureMockEnabled))
 const stateFilter = ref<OrderState | ''>('')
 const orderNoSearch = ref('')
 const orders = ref<StaffOrder[]>([])
@@ -50,7 +54,7 @@ function stateTagType(state: OrderState): 'info' | 'warning' | 'primary' | 'succ
 async function loadOrders() {
   if (!selectedStallId.value) return
   const page = await adminApi.listOrders(selectedStallId.value, {
-    serviceDate: DEFAULT_SERVICE_DATE,
+    serviceDate: serviceDate.value,
     state: stateFilter.value || undefined,
     orderNo: orderNoSearch.value.trim() || undefined,
   })
@@ -63,18 +67,28 @@ function openDetail(order: StaffOrder) {
   detailDrawer.value = true
 }
 
-watch([selectedStallId, stateFilter], loadOrders)
+watch([selectedStallId, stateFilter, serviceDate], loadOrders)
 
 onMounted(async () => {
-  const canteens = await adminApi.listCanteens()
-  const nested = await Promise.all(canteens.map((c) => adminApi.listStalls(c.id)))
-  stalls.value = nested.flat()
-  await loadOrders()
+  await session.ensureInitialized()
+  const { stalls: allowed } = await loadAuthorizedStalls(session.account)
+  stalls.value = allowed
+  if (allowed.length > 0) {
+    selectedStallId.value = allowed[0].id
+  }
 })
 </script>
 
 <template>
   <section class="admin-page">
+    <el-alert
+      v-if="isFutureMockEnabled"
+      title="M1 阶段提示：订单管理台账当前展示契约演示数据，真实订单流水将在 M2/M3 阶段接入。"
+      type="info"
+      show-icon
+      :closable="false"
+    />
+
     <div class="filter-bar">
       <div class="filter-left">
         <el-select v-model="selectedStallId" style="width: 190px">

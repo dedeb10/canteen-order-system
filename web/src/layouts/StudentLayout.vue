@@ -1,15 +1,25 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { isMockEnabled } from '@/api/client'
+import { isM1MockEnabled } from '@/api/client'
 import { useCartStore } from '@/stores/cart'
+import { useSessionStore } from '@/stores/session'
+import { ROLE_LABELS } from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
 const cart = useCartStore()
+const session = useSessionStore()
+
+const showAccountSheet = ref(false)
+const loggingOut = ref(false)
 
 const isSubPage = computed(
-  () => route.name === 'student-dish-detail' || route.name === 'student-checkout',
+  () =>
+    route.name === 'student-dish-detail' ||
+    route.name === 'student-checkout' ||
+    route.name === 'student-login' ||
+    route.name === 'student-register',
 )
 
 const activeTab = computed(() => {
@@ -19,12 +29,33 @@ const activeTab = computed(() => {
 })
 
 function handleBack() {
+  if (route.name === 'student-login' || route.name === 'student-register') {
+    router.push('/student')
+    return
+  }
   if (window.history.length > 1) {
     router.back()
   } else {
     router.push('/student')
   }
 }
+
+async function handleLogout() {
+  loggingOut.value = true
+  try {
+    await session.logout()
+    showAccountSheet.value = false
+    if (route.meta.roles && route.meta.roles.length > 0) {
+      await router.replace('/student')
+    }
+  } finally {
+    loggingOut.value = false
+  }
+}
+
+onMounted(() => {
+  void session.ensureInitialized()
+})
 </script>
 
 <template>
@@ -43,17 +74,32 @@ function handleBack() {
         <div v-else class="brand-bar">
           <div class="brand-left">
             <span class="brand-mark">食</span>
-            <div>
-              <div class="student-title">校园食堂预订取餐</div>
+            <div class="brand-copy">
+              <div class="student-title">校园食堂订餐</div>
               <div class="student-subtitle">
-                到窗自提 · 免排队 · {{ isMockEnabled ? 'Mock 演示' : '实时后端' }}
+                到窗自提 · {{ isM1MockEnabled ? 'Mock 演示' : '实时后端' }}
               </div>
             </div>
           </div>
-          <nav class="portal-switch" aria-label="三端入口切换">
-            <router-link to="/kitchen" class="portal-chip">后厨 KDS</router-link>
-            <router-link to="/admin" class="portal-chip">管理端</router-link>
-          </nav>
+
+          <div class="header-right">
+            <nav class="portal-switch" aria-label="三端入口切换">
+              <router-link to="/kitchen" class="portal-chip">KDS</router-link>
+              <router-link to="/admin" class="portal-chip">管理</router-link>
+            </nav>
+
+            <button
+              v-if="session.account"
+              type="button"
+              class="user-chip"
+              aria-label="当前登录账号"
+              @click="showAccountSheet = true"
+            >
+              <span class="user-dot">{{ session.account.loginName.slice(0, 1).toUpperCase() }}</span>
+              <span class="user-name">{{ session.account.loginName }}</span>
+            </button>
+            <router-link v-else to="/student/login" class="login-chip">登录</router-link>
+          </div>
         </div>
       </header>
 
@@ -90,10 +136,59 @@ function handleBack() {
           class="tab-item"
           :class="{ active: activeTab === 'orders' }"
         >
-          <van-icon :name="activeTab === 'orders' ? 'orders-o' : 'orders-o'" size="21" />
+          <van-icon name="orders-o" size="21" />
           <span>订单</span>
         </router-link>
       </nav>
+
+      <!-- 账号状态与退出登录抽屉 -->
+      <van-popup
+        v-model:show="showAccountSheet"
+        position="bottom"
+        round
+        :style="{ maxWidth: '430px', left: '50%', transform: 'translateX(-50%)' }"
+      >
+        <div v-if="session.account" class="account-sheet">
+          <div class="sheet-user-head">
+            <span class="sheet-avatar">
+              {{ session.account.loginName.slice(0, 1).toUpperCase() }}
+            </span>
+            <div>
+              <div class="sheet-username">{{ session.account.loginName }}</div>
+              <div class="sheet-role">
+                当前身份：{{ ROLE_LABELS[session.account.role] }} · 服务端 Session 有效
+              </div>
+            </div>
+          </div>
+
+          <div class="sheet-actions">
+            <button
+              v-if="session.isStudent"
+              type="button"
+              class="sheet-btn"
+              @click="showAccountSheet = false; router.push('/student/orders')"
+            >
+              查看我的预约订单
+            </button>
+            <button
+              v-else
+              type="button"
+              class="sheet-btn"
+              @click="showAccountSheet = false; router.push(session.getDefaultHomeForRole(session.account.role))"
+            >
+              前往{{ ROLE_LABELS[session.account.role] }}工作台
+            </button>
+            <button
+              type="button"
+              class="sheet-btn danger"
+              :disabled="loggingOut"
+              @click="handleLogout"
+            >
+              {{ loggingOut ? '正在退出...' : '退出登录' }}
+            </button>
+          </div>
+        </div>
+      </van-popup>
     </div>
   </div>
 </template>
@@ -132,24 +227,28 @@ function handleBack() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 9px 12px;
 }
 
 .brand-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand-copy {
   min-width: 0;
 }
 
 .brand-mark {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
   background: #e85d26;
   color: #ffffff;
   font-weight: 800;
-  font-size: 16px;
+  font-size: 15px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -157,22 +256,31 @@ function handleBack() {
 }
 
 .student-title {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
   color: #1f1916;
   line-height: 1.25;
+  white-space: nowrap;
 }
 
 .student-subtitle {
-  font-size: 11px;
+  font-size: 10.5px;
   color: #7c726a;
   margin-top: 1px;
+  white-space: nowrap;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .portal-switch {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -182,8 +290,9 @@ function handleBack() {
   color: #625850;
   background: #f4efe8;
   border: 1px solid #e6ded3;
-  padding: 4px 8px;
+  padding: 4px 7px;
   border-radius: 999px;
+  white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease;
 }
 
@@ -191,6 +300,51 @@ function handleBack() {
   background: #fff0e8;
   color: #e85d26;
   border-color: #f7c7b2;
+}
+
+.login-chip {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #ffffff;
+  background: #e85d26;
+  padding: 5px 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid #f5cdb9;
+  background: #fff4ee;
+  color: #9a3412;
+  padding: 3px 8px 3px 4px;
+  border-radius: 999px;
+  cursor: pointer;
+  max-width: 108px;
+}
+
+.user-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #e85d26;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.user-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .subpage-bar {
@@ -236,7 +390,6 @@ function handleBack() {
 }
 
 .student-content.has-tabbar {
-  /* 预留底部固定 Tabbar + 悬浮购物车条空间，保证最后一张菜品卡完全可见 */
   padding-bottom: 132px;
 }
 
@@ -295,12 +448,87 @@ function handleBack() {
   border: 1.5px solid #ffffff;
 }
 
+.account-sheet {
+  padding: 20px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sheet-user-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sheet-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #e85d26;
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sheet-username {
+  font-size: 16px;
+  font-weight: 800;
+  color: #1f1916;
+}
+
+.sheet-role {
+  font-size: 12px;
+  color: #7c726a;
+  margin-top: 2px;
+}
+
+.sheet-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sheet-btn {
+  height: 42px;
+  border-radius: 12px;
+  border: 1px solid #e6ded3;
+  background: #faf7f2;
+  color: #1f1916;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sheet-btn.danger {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
 @media (max-width: 430px) {
   .student-viewport {
     background: #faf7f2;
   }
   .student-shell {
     box-shadow: none;
+  }
+}
+
+@media (max-width: 374px) {
+  .brand-bar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .portal-chip {
+    padding: 3px 6px;
+    font-size: 10.5px;
+  }
+  .user-chip {
+    max-width: 88px;
   }
 }
 </style>

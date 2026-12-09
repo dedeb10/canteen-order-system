@@ -1,0 +1,369 @@
+package com.canteen;
+
+import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+import com.fasterxml.jackson.databind.JsonNode;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
+import org.springframework.test.context.ActiveProfiles;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@ActiveProfiles("test")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spring.datasource.url=${TEST_DB_URL}",
+        "spring.datasource.username=${TEST_DB_USER}",
+        "spring.datasource.password=${TEST_DB_PASSWORD}",
+        "canteen.cors.allowed-origins=http://localhost:5173"
+})
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class M1IntegrationTest {
+    @Autowired TestRestTemplate http;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired PasswordEncoder passwords;
+    @Autowired JdbcIndexedSessionRepository sessions;
+    @Autowired Flyway flyway;
+    private final String password = UUID.randomUUID().toString();
+    private Browser admin;
+
+    @BeforeAll
+    void signInAsPlatformAdmin() {
+        String name = loginName();
+        jdbc.update("INSERT INTO account(login_name,password_hash,role,enabled) VALUES(?,?,'ADMIN',TRUE)",
+                name, passwords.encode(password));
+        admin = login(name);
+    }
+
+    @Test
+    void studentLoginRotatesSessionAndCsrfAndLogoutDeletesJdbcSession() {
+        var anonymous = new Browser();
+        expectError(anonymous.get("/auth/me"), 401, "LOGIN_REQUIRED");
+        String name = loginName();
+        var student = data(admin.post("/admin/accounts", createAccount(name, "STUDENT", List.of())));
+        String id = id(student);
+        assertThat(student.path("stallIds").isEmpty()).isTrue();
+        var saved = jdbc.queryForObject("SELECT password_hash FROM account WHERE id = ?", String.class, id);
+        assertThat(saved).startsWith("$2").isNotEqualTo(password);
+        assertThat(passwords.matches(password, saved)).isTrue();
+        expectError(admin.post("/admin/accounts", createAccount(name, "STUDENT", List.of())), 409, "STATE_CHANGED");
+        expectError(admin.post("/admin/accounts", createAccount(loginName(), "ADMIN", List.of("1"))), 400, "INVALID_INPUT");
+        var utf8Overflow = createAccount(loginName(), "STUDENT", List.of());
+        expectError(admin.post("/admin/accounts", Map.of("loginName", utf8Overflow.get("loginName"),
+                "role", "STUDENT", "initialPassword", "餐".repeat(25), "stallIds", List.of())), 400, "INVALID_INPUT");
+
+        expectError(anonymous.post("/auth/login", Map.of("loginName", name, "password", password)), 403, "SCOPE_DENIED");
+        anonymous.refreshCsrf();
+        expectError(anonymous.post("/auth/login", Map.of("loginName", name, "password", "wrong")), 401, "LOGIN_REQUIRED");
+        expectError(anonymous.get("/auth/me"), 401, "LOGIN_REQUIRED");
+        String oldCookie = anonymous.cookie;
+        assertThat(data(anonymous.post("/auth/login", Map.of("loginName", name, "password", password))))
+                .isEqualTo(student);
+        assertThat(anonymous.cookie).isNotEqualTo(oldCookie);
+        assertThat(sessions.findByPrincipalName(id)).hasSize(1);
+        assertThat(data(anonymous.get("/auth/me"))).isEqualTo(student);
+        expectError(anonymous.get("/admin/accounts"), 403, "SCOPE_DENIED");
+        expectError(anonymous.post("/auth/logout", null), 403, "SCOPE_DENIED");
+
+        anonymous.refreshCsrf();
+        String authenticatedCookie = anonymous.cookie;
+        assertThat(data(anonymous.post("/auth/logout", null)).path("loggedOut").asBoolean()).isTrue();
+        assertThat(sessions.findByPrincipalName(id)).isEmpty();
+        var replay = new Browser();
+        replay.cookie = authenticatedCookie;
+        expectError(replay.get("/auth/me"), 401, "LOGIN_REQUIRED");
+    }
+
+    @Test
+    void accountListIsPaginatedAndInvalidGrantsRollBack() {
+        String staffName = loginName();
+        expectError(admin.post("/admin/accounts", createAccount(staffName, "STAFF", List.of(Long.toString(Long.MAX_VALUE)))),
+                400, "INVALID_INPUT");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM account WHERE login_name = ?", Integer.class, staffName))
+                .isZero();
+        String staffId = id(data(admin.post("/admin/accounts", createAccount(staffName, "STAFF", List.of()))));
+        var list = data(admin.get("/admin/accounts?page=1&pageSize=100"));
+        assertThat(list.path("total").asLong()).isPositive();
+        assertThat(list.path("records")).anySatisfy(row -> {
+            assertThat(row.path("id").asText()).isEqualTo(staffId);
+            assertThat(row.has("passwordHash")).isFalse();
+        });
+        assertThat(data(admin.get("/admin/accounts?page=2147483647&pageSize=100")).path("records").isEmpty()).isTrue();
+        expectError(admin.get("/admin/accounts?pageSize=101"), 400, "INVALID_INPUT");
+    }
+
+    @Test
+    void staffGrantsRefreshAndRevocationInvalidatesEveryOldSession() {
+        String canteen = createCanteen(true);
+        String firstStall = createStall(canteen, true);
+        String secondStall = createStall(canteen, true);
+        String name = loginName();
+        String account = id(data(admin.post("/admin/accounts", createAccount(name, "STAFF", List.of(firstStall)))));
+        String accountPath = "/admin/accounts/" + account;
+
+        var first = login(name);
+        var second = login(name);
+        assertThat(sessions.findByPrincipalName(account)).hasSize(2);
+        assertThat(data(first.get(staffPath(firstStall, "/dishes"))).isEmpty()).isTrue();
+        expectError(first.get(staffPath(secondStall, "/dishes")), 403, "SCOPE_DENIED");
+        expectError(first.post(staffPath(secondStall, "/stations"), named("越权", true)), 403, "SCOPE_DENIED");
+        expectError(first.get("/admin/canteens"), 403, "SCOPE_DENIED");
+
+        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall, secondStall))));
+        assertThat(data(first.get("/auth/me")).path("stallIds").size()).isEqualTo(2);
+        assertThat(data(first.get(staffPath(secondStall, "/dishes"))).isEmpty()).isTrue();
+
+        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall))));
+        data(admin.put(accountPath, updateAccount("STAFF", true, List.of(firstStall, secondStall))));
+        expectError(first.get("/auth/me"), 401, "LOGIN_REQUIRED");
+        expectError(second.get("/auth/me"), 401, "LOGIN_REQUIRED");
+        assertThat(sessions.findByPrincipalName(account)).isEmpty();
+
+        var changedRole = login(name);
+        data(admin.put(accountPath, updateAccount("STUDENT", true, List.of())));
+        expectError(changedRole.get("/auth/me"), 401, "LOGIN_REQUIRED");
+        var disabled = login(name);
+        assertThat(data(disabled.get("/auth/me")).path("role").asText()).isEqualTo("STUDENT");
+        data(admin.put(accountPath, updateAccount("STUDENT", false, List.of())));
+        expectError(disabled.get("/auth/me"), 401, "LOGIN_REQUIRED");
+        var reLogin = new Browser();
+        reLogin.refreshCsrf();
+        expectError(reLogin.post("/auth/login", Map.of("loginName", name, "password", password)), 401, "LOGIN_REQUIRED");
+    }
+
+    @Test
+    void adminManagesCanteenAndStallWhilePublicReadsOnlyEnabledResources() {
+        String canteen = createCanteen(true);
+        String other = createCanteen(false);
+        String open = createStall(canteen, true);
+        String closed = createStall(canteen, false);
+        var anonymous = new Browser();
+        assertThat(data(anonymous.get("/canteens"))).noneMatch(item -> id(item).equals(other));
+        assertThat(data(admin.get("/admin/canteens"))).anyMatch(item -> id(item).equals(other));
+        String path = "/canteens/" + canteen + "/stalls";
+        assertThat(data(anonymous.get(path))).extracting(M1IntegrationTest::id).containsExactly(open);
+        assertThat(data(admin.get("/admin" + path))).extracting(M1IntegrationTest::id).containsExactly(open, closed);
+        var stallChange = Map.of("name", "窗口改名", "pickupLocation", "东侧", "enabled", false);
+        expectError(admin.put("/admin/canteens/" + other + "/stalls/" + open, stallChange), 404, "NOT_FOUND");
+        assertThat(data(admin.put("/admin" + path + "/" + open, stallChange)).path("name").asText()).isEqualTo("窗口改名");
+        assertThat(data(anonymous.get(path)).isEmpty()).isTrue();
+        data(admin.put("/admin/canteens/" + canteen, named("食堂暂停", false)));
+        expectError(anonymous.get(path), 404, "NOT_FOUND");
+    }
+
+    @Test
+    void dishVariantsUseOwnStationsAndReferencedVariantsCanOnlyBeSoftDisabled() {
+        String canteen = createCanteen(true);
+        String stall = createStall(canteen, true);
+        String other = createStall(canteen, true);
+        String station = id(data(admin.post(staffPath(stall, "/stations"), named("炒制", true))));
+        String otherStation = id(data(admin.post(staffPath(other, "/stations"), named("异档口工位", true))));
+        assertThat(data(admin.get(staffPath(stall, "/stations")))).hasSize(1);
+        data(admin.put(staffPath(stall, "/stations/" + station), named("热菜", true)));
+        String dishes = staffPath(stall, "/dishes");
+        expectError(admin.post(dishes, dish("越权工位", List.of(variant(otherStation, true)))), 400, "INVALID_INPUT");
+        assertThat(data(admin.get(dishes)).isEmpty()).isTrue();
+        var created = data(admin.post(dishes, dish("番茄面", List.of(variant(station, true), variant(station, true)))));
+        String dish = id(created);
+        String first = id(created.path("variants").get(0));
+        String omitted = id(created.path("variants").get(1));
+        var kept = variant(station, true);
+        kept.put("id", first);
+        var updated = data(admin.put(dishes + "/" + dish, dish("番茄鸡蛋面", List.of(kept))));
+        assertThat(updated.path("imageUrl").asText()).isEqualTo("https://example.invalid/menu.png");
+        assertThat(updated.path("variants")).extracting(M1IntegrationTest::id).containsExactly(first);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM dish_variant WHERE id = ?", Integer.class, omitted)).isZero();
+
+        String menuItem = id(data(admin.post(staffPath(stall, "/menu-items"), menu(first, "2031-01-01", 1200, true))));
+        expectError(admin.put(dishes + "/" + dish, dish("回滚菜名", List.of(variant(station, true)))), 409, "STATE_CHANGED");
+        assertThat(data(admin.get(dishes)).get(0).path("name").asText()).isEqualTo("番茄鸡蛋面");
+        kept.put("enabled", false);
+        assertThat(data(admin.put(dishes + "/" + dish, dish("番茄鸡蛋面", List.of(kept))))
+                .path("variants").get(0).path("enabled").asBoolean()).isFalse();
+        expectError(admin.post(staffPath(stall, "/menu-items"), menu(first, "2031-01-02", 1200, true)), 400, "INVALID_INPUT");
+        expectError(new Browser().get("/menu-items/" + menuItem), 404, "NOT_FOUND");
+    }
+
+    @Test
+    void dailyMenuFiltersDatesAndTracksPriceQuotaAndManualSaleState() {
+        String stall = createStall(createCanteen(true), true);
+        String station = id(data(admin.post(staffPath(stall, "/stations"), named("主食工位", true))));
+        var dish = data(admin.post(staffPath(stall, "/dishes"), dish("牛肉面", List.of(variant(station, true)))));
+        String variant = id(dish.path("variants").get(0));
+        String writePath = staffPath(stall, "/menu-items");
+        var first = data(admin.post(writePath, menu(variant, "2031-01-01", 1200, true)));
+        var second = data(admin.post(writePath, menu(variant, "2031-01-02", 1500, false)));
+        String firstId = id(first);
+        assertThat(second.path("dishId").asText()).isEqualTo(id(dish));
+        assertThat(second.path("unitPriceFen").asLong()).isEqualTo(1500);
+        assertThat(second.path("availableQty").asInt()).isZero();
+        expectError(admin.post(writePath, menu(variant, "2031-01-01", 1600, true)), 409, "STATE_CHANGED");
+
+        var anonymous = new Browser();
+        String readPath = "/stalls/" + stall + "/menu?serviceDate=";
+        assertThat(data(anonymous.get(readPath + "2031-01-01"))).extracting(M1IntegrationTest::id).containsExactly(firstId);
+        assertThat(data(anonymous.get(readPath + "2031-01-01&keyword=zzz")).isEmpty()).isTrue();
+        assertThat(data(anonymous.get(readPath + "2031-01-02"))).extracting(M1IntegrationTest::id).containsExactly(id(second));
+        expectError(anonymous.get(readPath + "2031-02-31"), 400, "INVALID_INPUT");
+        assertThat(data(admin.get(writePath + "?serviceDate=2031-01-02")).get(0).path("onSale").asBoolean()).isFalse();
+        assertThat(data(anonymous.get("/menu-items/" + firstId))).isEqualTo(first);
+
+        jdbc.update("UPDATE menu_item SET occupied=3 WHERE id=?", firstId);
+        String edit = writePath + "/" + firstId;
+        expectError(admin.put(edit, editMenu(1300, 2, true, 0)), 409, "STATE_CHANGED");
+        var paused = data(admin.put(edit, editMenu(1300, 10, false, 0)));
+        assertThat(paused.path("version").asLong()).isEqualTo(1);
+        assertThat(paused.path("occupied").asInt()).isEqualTo(3);
+        assertThat(paused.path("availableQty").asInt()).isZero();
+        expectError(admin.put(edit, editMenu(1350, 10, true, 0)), 409, "VERSION_CONFLICT");
+        var active = data(admin.put(edit, editMenu(1400, 10, true, 1)));
+        assertThat(active.path("availableQty").asInt()).isEqualTo(7);
+        assertThat(active.path("unitPriceFen").asLong()).isEqualTo(1400);
+        assertThat(active.path("serviceDate").asText()).isEqualTo("2031-01-01");
+    }
+
+    @Test
+    void migrationAndGeneratedDocumentationAreReady() {
+        flyway.validate();
+        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).contains("1", "2");
+        var api = http.getForObject("/v3/api-docs", JsonNode.class).path("paths");
+        var contract = http.getForObject("/openapi/openapi-v0.2.0.json", JsonNode.class).path("paths");
+        assertThat(api.size()).isEqualTo(21);
+        assertThat(api.properties().stream().mapToInt(entry -> entry.getValue().size()).sum()).isEqualTo(27);
+        api.properties().stream().filter(entry -> !entry.getKey().equals("/api/health"))
+                .forEach(entry -> entry.getValue().properties().forEach(operation -> {
+                    var expected = contract.path(entry.getKey().substring("/api/v1".length())).path(operation.getKey());
+                    assertThat(operation.getValue().path("operationId").asText()).isNotBlank()
+                            .isEqualTo(expected.path("operationId").asText());
+                    if (operation.getKey().equals("post") || operation.getKey().equals("put")) {
+                        assertThat(operation.getValue().path("parameters")).anyMatch(parameter ->
+                                parameter.path("name").asText().equals("X-CSRF-Token")
+                                        && parameter.path("required").asBoolean());
+                    }
+                }));
+    }
+
+    private Browser login(String name) {
+        var browser = new Browser();
+        browser.refreshCsrf();
+        data(browser.post("/auth/login", Map.of("loginName", name, "password", password)));
+        browser.refreshCsrf();
+        return browser;
+    }
+
+    private String createCanteen(boolean enabled) {
+        return id(data(admin.post("/admin/canteens", named("食堂", enabled))));
+    }
+
+    private String createStall(String canteen, boolean enabled) {
+        return id(data(admin.post("/admin/canteens/" + canteen + "/stalls",
+                Map.of("name", "面食档口", "pickupLocation", "二楼", "enabled", enabled))));
+    }
+
+    private Map<String, Object> createAccount(String name, String role, List<String> stalls) {
+        return Map.of("loginName", name, "role", role, "initialPassword", password, "stallIds", stalls);
+    }
+
+    private static Map<String, Object> updateAccount(String role, boolean enabled, List<String> stalls) {
+        return Map.of("role", role, "enabled", enabled, "stallIds", stalls);
+    }
+
+    private static Map<String, Object> named(String name, boolean enabled) {
+        return Map.of("name", name, "enabled", enabled);
+    }
+
+    private static Map<String, Object> dish(String name, List<Map<String, Object>> variants) {
+        return Map.of("name", name, "category", "主食", "description", "每日现做",
+                "imageUrl", "https://example.invalid/menu.png", "variants", variants);
+    }
+
+    private static Map<String, Object> variant(String station, boolean enabled) {
+        return new HashMap<>(Map.of("label", "标准份", "stationId", station,
+                "maxBatchQty", 4, "batchMinutes", 6, "enabled", enabled));
+    }
+
+    private static Map<String, Object> menu(String variant, String date, long price, boolean onSale) {
+        return Map.of("variantId", variant, "serviceDate", date, "unitPriceFen", price, "quota", 12, "onSale", onSale);
+    }
+
+    private static Map<String, Object> editMenu(long price, int quota, boolean onSale, long version) {
+        return Map.of("unitPriceFen", price, "quota", quota, "onSale", onSale, "version", version);
+    }
+
+    private static String loginName() {
+        return "user-" + UUID.randomUUID();
+    }
+
+    private static String staffPath(String stall, String suffix) {
+        return "/staff/stalls/" + stall + suffix;
+    }
+
+    private static String id(JsonNode node) {
+        assertThat(node.path("id").isTextual()).isTrue();
+        return node.path("id").asText();
+    }
+
+    private static JsonNode data(ResponseEntity<JsonNode> response) {
+        assertThat(response.getStatusCode().value()).withFailMessage("response: %s", response.getBody()).isEqualTo(200);
+        assertThat(response.getBody().path("code").asInt()).isEqualTo(1);
+        return response.getBody().path("data");
+    }
+
+    private static void expectError(ResponseEntity<JsonNode> response, int status, String reason) {
+        assertThat(response.getStatusCode().value()).withFailMessage("response: %s", response.getBody()).isEqualTo(status);
+        assertThat(response.getBody().path("code").asInt(-1)).isZero();
+        assertThat(response.getBody().at("/data/reason").asText()).isEqualTo(reason);
+    }
+
+    private class Browser {
+        private String cookie;
+        private String csrf;
+
+        void refreshCsrf() {
+            csrf = data(get("/auth/csrf")).path("token").asText();
+            assertThat(csrf).isNotBlank();
+        }
+
+        ResponseEntity<JsonNode> get(String path) {
+            return exchange(path, HttpMethod.GET, null);
+        }
+
+        ResponseEntity<JsonNode> post(String path, Object body) {
+            return exchange(path, HttpMethod.POST, body);
+        }
+
+        ResponseEntity<JsonNode> put(String path, Object body) {
+            return exchange(path, HttpMethod.PUT, body);
+        }
+
+        private ResponseEntity<JsonNode> exchange(String path, HttpMethod method, Object body) {
+            var headers = new HttpHeaders();
+            if (cookie != null) {
+                headers.set(HttpHeaders.COOKIE, cookie);
+            }
+            if (method != HttpMethod.GET && csrf != null) {
+                headers.set("X-CSRF-Token", csrf);
+            }
+            var response = http.exchange("/api/v1" + path, method, new HttpEntity<>(body, headers), JsonNode.class);
+            for (String setCookie : response.getHeaders().getOrEmpty(HttpHeaders.SET_COOKIE)) {
+                if (setCookie.startsWith("JSESSIONID=")) {
+                    cookie = setCookie.split(";", 2)[0];
+                }
+            }
+            return response;
+        }
+    }
+}

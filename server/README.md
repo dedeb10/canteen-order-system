@@ -1,10 +1,10 @@
-# M0 后端启动与验收
+# 后端启动与验收
 
 以下 PowerShell 命令在仓库根目录执行。需要 JDK 21、Maven 3.9.4 和 MySQL 8.0。Maven 从同一工作树的 `db/migration/` 和 `docs/api/` 读取迁移脚本与共享契约，打包后的 JAR 可以独立运行。
 
 ## 准备数据库
 
-先在 MySQL 中准备应用库和独立测试库，字符集使用 `utf8mb4`。账号须有对应库的读写和迁移权限。首次启动时 Flyway 创建 `flyway_schema_history` 并登记 V1，重复启动时校验已应用的迁移。后续迁移在 `db/migration/` 追加新的版本号。
+先在 MySQL 中准备应用库和独立测试库，字符集使用 `utf8mb4`。账号须有对应库的读写和迁移权限。Flyway 登记 V1 基线，并通过 V2 建立账号、档口授权、食堂、档口、工位、菜品、菜品规格、每日菜单项和 Spring Session 的表。M0 数据库直接启动即可升级，后续启动会校验已应用的迁移。
 
 ```sql
 CREATE DATABASE canteen_order_system CHARACTER SET utf8mb4;
@@ -34,18 +34,43 @@ java -jar server/target/canteen-order-system-0.1.0.jar --spring.profiles.active=
 | 进程健康检查 | `http://localhost:8081/api/health` |
 | 当前会话的 CSRF token | `http://localhost:8081/api/v1/auth/csrf` |
 | Swagger UI | `http://localhost:8081/swagger-ui/index.html` |
-| M0 运行时 OpenAPI | `http://localhost:8081/v3/api-docs` |
+| M1 运行时 OpenAPI | `http://localhost:8081/v3/api-docs` |
 | 共享设计契约 | `http://localhost:8081/openapi/openapi-v0.2.0.json` |
 
-Swagger UI 可切换 M0 已实现的接口与 v0.2.0 设计契约。`GET /api/health` 是进程存活检查，响应示例为 `{"code":1,"msg":"成功","data":{"status":"UP"}}`。数据库连通性由启动迁移和集成测试单独验证。
+Swagger UI 可切换当前已实现的接口与 v0.2.0 设计契约。`GET /api/health` 检查进程存活。数据库连通性由启动迁移和集成测试验证。
 
 ## 浏览器会话
 
-浏览器从 `GET /api/v1/auth/csrf` 取得 `data.token`，同时接收 `JSESSIONID`。后续写请求应携带同一 Cookie，并在 `X-CSRF-Token` 请求头中传回 token。服务端按需创建 Session，Cookie 使用 `HttpOnly`、`SameSite=Lax`，默认启用 `Secure`。`dev` 配置支持本地 HTTP，可用 `SESSION_COOKIE_SECURE` 覆盖。
+浏览器从 `GET /api/v1/auth/csrf` 取得 `data.token`，同时接收 `JSESSIONID`。请求 `POST /api/v1/auth/login` 时提交 `loginName`、`password` 和同一 Cookie，在 `X-CSRF-Token` 请求头中传回 token。成功后浏览器更新 Cookie，并再次领取 CSRF token。使用 `GET /api/v1/auth/me` 查询当前账号，使用带 CSRF 的 `POST /api/v1/auth/logout` 注销当前会话。
+
+Spring Session 将会话存入 MySQL。Cookie 使用 `HttpOnly`、`SameSite=Lax`，默认启用 `Secure`。`dev` 配置支持本地 HTTP，可用 `SESSION_COOKIE_SECURE` 覆盖。禁用账号、改角色或缩减授权档口时，事务同步递增账号的会话修订号。存量会话从事务提交起失去访问权，服务端在下次收到该会话时注销它。
 
 默认部署使用同源访问。`dev` 允许来自 `http://localhost:5173` 和 `http://127.0.0.1:5173` 的带凭据请求。可通过 `CORS_ALLOWED_ORIGINS` 指定逗号分隔的完整来源。本地前后端使用相同主机名，跨端口请求需设置 `credentials: 'include'`。
 
-有效的 CORS 预检由 CORS 过滤器处理。其余非 GET/HEAD 请求校验 CSRF，豁免范围仅为契约列出的三个渠道回调 POST。M0 仅提供 Session 和 CSRF 基础，账号登录与授权归属在 M1 实现，渠道回调处理在 M3 实现。
+有效的 CORS 预检由 CORS 过滤器处理。其余非 GET/HEAD 请求校验 CSRF，豁免范围仅为契约列出的三个渠道回调 POST。渠道回调处理在 M3 实现。
+
+## 首个管理员和 M1 接口
+
+迁移后由数据库管理员通过可信客户端初始化首个 `ADMIN`。可使用 Apache `htpasswd -nB -C 12 admin` 交互生成 BCrypt 哈希，在 SQL 客户端中填入输出的哈希部分。初始化后，由管理员通过账号接口维护学生与工作人员。
+
+```sql
+INSERT INTO account (login_name, password_hash, role, enabled)
+VALUES ('admin', '<BCrypt hash>', 'ADMIN', TRUE);
+```
+
+下表省略 `/api/v1` 前缀。
+
+| 访问权限 | 接口 |
+| --- | --- |
+| 匿名 | `POST /auth/login`，`GET /canteens`、`/canteens/{canteenId}/stalls`、`/stalls/{stallId}/menu`、`/menu-items/{menuItemId}` |
+| 已登录账号 | `GET /auth/me`，`POST /auth/logout` |
+| ADMIN | `GET/POST /admin/accounts`，`PUT /admin/accounts/{accountId}` |
+| ADMIN | `GET/POST /admin/canteens`、`/admin/canteens/{canteenId}/stalls`，在相应资源路径追加 `/{resourceId}` 后使用 PUT |
+| ADMIN 或授权档口的 STAFF | `GET/POST /staff/stalls/{stallId}/stations`、`/staff/stalls/{stallId}/dishes`、`/staff/stalls/{stallId}/menu-items`，在相应资源路径追加 `/{resourceId}` 后使用 PUT |
+
+公共菜单与后台菜单列表按 `serviceDate=yyyy-MM-dd` 查询。公共菜单可另按 `category` 和 `keyword` 筛选。菜单价格以分为单位，手动停售项的可售量为 0。规格停用后退出公共菜单，后台继续保留引用和停售标记。菜单更新携带 `version` 并保留供餐日和规格归属。
+
+学生自助注册、工作人员角色细分、整日菜单发布与移除的接口方案见 [M1 接口变更提案](M1-contract-proposal.md)。
 
 ## 测试与构建
 

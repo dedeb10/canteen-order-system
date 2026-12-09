@@ -8,12 +8,20 @@ spring:
   flyway:
     fail-on-missing-locations: true
     validate-migration-naming: true
+  session:
+    jdbc:
+      initialize-schema: never
+      table-name: spring_session
   jackson:
     time-zone: Asia/Shanghai
+    deserialization:
+      accept-float-as-int: false
+      fail-on-numbers-for-enums: true
 
 mybatis:
   configuration:
     map-underscore-to-camel-case: true
+    arg-name-based-constructor-auto-mapping: true
 
 server:
   servlet:
@@ -33,9 +41,9 @@ springdoc:
   api-docs:
     version: OPENAPI_3_0
   swagger-ui:
-    urls-primary-name: M0
+    urls-primary-name: M1
     urls:
-      - name: M0
+      - name: M1
         url: /v3/api-docs
       - name: v0.2.0
         url: /openapi/openapi-v0.2.0.json

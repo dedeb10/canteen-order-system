@@ -98,6 +98,7 @@ describe('M1 Business Flows: Student Menu & Admin Canteen / Stall / Dish / Daily
       role: staffNoodle.role,
       enabled: staffNoodle.enabled,
       stallIds: [...staffNoodle.stallIds, newStall.id],
+      version: staffNoodle.version,
     })
 
     const { wrapper: stallView } = await mountAppAt('/admin/stalls')

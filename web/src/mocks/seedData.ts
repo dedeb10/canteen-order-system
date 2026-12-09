@@ -1,5 +1,5 @@
 import type {
-  Account,
+  AdminAccount,
   Batch,
   Canteen,
   Dish,
@@ -15,12 +15,12 @@ import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 export const SERVICE_DATE = DEFAULT_SERVICE_DATE
 
-export const SEED_ACCOUNTS: Account[] = [
-  { id: '1001', loginName: 'student01', role: 'STUDENT', stallIds: [], enabled: true },
-  { id: '1002', loginName: '2025010824', role: 'STUDENT', stallIds: [], enabled: true },
-  { id: '2001', loginName: 'staff01', role: 'STAFF', stallIds: ['7', '8'], enabled: true },
-  { id: '2002', loginName: 'staff_noodle', role: 'STAFF', stallIds: ['9'], enabled: true },
-  { id: '3001', loginName: 'admin01', role: 'ADMIN', stallIds: [], enabled: true },
+export const SEED_ACCOUNTS: AdminAccount[] = [
+  { id: '1001', loginName: 'student01', role: 'STUDENT', stallIds: [], enabled: true, version: 0 },
+  { id: '1002', loginName: '2025010824', role: 'STUDENT', stallIds: [], enabled: true, version: 0 },
+  { id: '2001', loginName: 'staff01', role: 'STAFF', stallIds: ['7', '8'], enabled: true, version: 0 },
+  { id: '2002', loginName: 'staff_noodle', role: 'STAFF', stallIds: ['9'], enabled: true, version: 0 },
+  { id: '3001', loginName: 'admin01', role: 'ADMIN', stallIds: [], enabled: true, version: 0 },
 ]
 
 export const SEED_CANTEENS: Canteen[] = [

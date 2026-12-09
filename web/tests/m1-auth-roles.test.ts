@@ -163,19 +163,25 @@ describe('M1 Authentication, Registration, Session & Role Route Access', () => {
       initialPassword: 'password123',
       stallIds: ['7'],
     })
+    expect(created.version).toBe(0)
 
-    // 以临时员工身份登录
+    // 以临时员工身份登录（认证对象不包含后台管理用 version）
     const logged = await authApi.login('staff_temp', 'password123')
     expect(logged.id).toBe(created.id)
-    expect((await authApi.me()).loginName).toBe('staff_temp')
+    expect('version' in logged).toBe(false)
+    const me = await authApi.me()
+    expect(me.loginName).toBe('staff_temp')
+    expect('version' in me).toBe(false)
 
-    // 管理员禁用该账号
+    // 管理员携带快照 version 禁用该账号
     await authApi.login('admin01', '123456')
-    await adminApi.updateAccount(created.id, {
+    const disabled = await adminApi.updateAccount(created.id, {
       role: 'STAFF',
       enabled: false,
       stallIds: ['7'],
+      version: created.version,
     })
+    expect(disabled.version).toBe(1)
 
     // 禁用后不可再次登录
     await expect(authApi.login('staff_temp', 'password123')).rejects.toMatchObject({

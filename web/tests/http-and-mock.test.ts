@@ -9,7 +9,7 @@ import {
   studentApi,
 } from '@/api/client'
 import { ApiError, getCsrfTokenCache } from '@/api/http'
-import type { Account, PageResult } from '@/types/api'
+import type { AdminAccount, PageResult } from '@/types/api'
 import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 const OTHER_DATE = '2026-12-08'
@@ -294,13 +294,15 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
   it('[D3] enforces page and pageSize pagination across accounts, staff orders, payment exceptions and student orders', async () => {
     await authApi.login('admin01', '123456')
 
-    const accUrlRes = await http.get<PageResult<Account>>('/admin/accounts?page=1&pageSize=1')
+    const accUrlRes = await http.get<PageResult<AdminAccount>>('/admin/accounts?page=1&pageSize=1')
     expect(accUrlRes.data.total).toBe(5)
     expect(accUrlRes.data.records).toHaveLength(1)
+    expect(accUrlRes.data.records[0].version).toBe(0)
 
     const accPage2 = await adminApi.listAccounts({ page: 2, pageSize: 2 })
     expect(accPage2.total).toBe(5)
     expect(accPage2.records).toHaveLength(2)
+    expect(accPage2.records.every((acc) => Number.isInteger(acc.version) && acc.version >= 0)).toBe(true)
     expect(accPage2.records[0].id).not.toBe(accUrlRes.data.records[0].id)
 
     const staffOrdersP1 = await adminApi.listOrders('7', { page: 1, pageSize: 2 })
@@ -538,5 +540,75 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       httpStatus: 401,
       reason: 'LOGIN_REQUIRED',
     })
+  })
+
+  it('[D4] enforces AdminAccount optimistic locking in contractMock while keeping auth Account and session_revision independent', async () => {
+    const loggedAdmin = await authApi.login('admin01', '123456')
+    expect('version' in loggedAdmin).toBe(false)
+    const meAdmin = await authApi.me()
+    expect('version' in meAdmin).toBe(false)
+
+    // 创建账号初始 version=0
+    const created = await adminApi.createAccount({
+      loginName: 'staff_ver_check',
+      role: 'STAFF',
+      initialPassword: 'password123',
+      stallIds: ['7'],
+    })
+    expect(created.version).toBe(0)
+
+    // 缺少 version 或非法负数/浮点 version 返回 400 INVALID_INPUT，且不修改账号
+    await expect(
+      http.put(`/admin/accounts/${created.id}`, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8'],
+      }),
+    ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
+    await expect(
+      http.put(`/admin/accounts/${created.id}`, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8'],
+        version: -1,
+      }),
+    ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
+
+    // 正常更新后 version + 1
+    const updated1 = await adminApi.updateAccount(created.id, {
+      role: 'STAFF',
+      enabled: true,
+      stallIds: ['7', '8'],
+      version: 0,
+    })
+    expect(updated1.version).toBe(1)
+    expect(updated1.stallIds).toEqual(['7', '8'])
+
+    // 过期 version=0 返回 409 VERSION_CONFLICT，不修改角色、启用态、档口或 version
+    await expect(
+      adminApi.updateAccount(created.id, {
+        role: 'ADMIN',
+        enabled: false,
+        stallIds: [],
+        version: 0,
+      }),
+    ).rejects.toMatchObject({ httpStatus: 409, reason: 'VERSION_CONFLICT' })
+
+    const afterConflict = (await adminApi.listAllAccounts()).find((a) => a.id === created.id)!
+    expect(afterConflict.role).toBe('STAFF')
+    expect(afterConflict.enabled).toBe(true)
+    expect(afterConflict.stallIds).toEqual(['7', '8'])
+    expect(afterConflict.version).toBe(1)
+
+    // 验证 session_revision 与 version 独立：不禁用/不改角色/不缩减档口的更新推进 version 但不使当前会话失效
+    const selfAdmin = (await adminApi.listAllAccounts()).find((a) => a.loginName === 'admin01')!
+    const selfUpdated = await adminApi.updateAccount(selfAdmin.id, {
+      role: 'ADMIN',
+      enabled: true,
+      stallIds: [],
+      version: selfAdmin.version,
+    })
+    expect(selfUpdated.version).toBe(selfAdmin.version + 1)
+    expect((await authApi.me()).loginName).toBe('admin01')
   })
 })

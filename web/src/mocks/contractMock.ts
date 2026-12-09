@@ -21,6 +21,7 @@ import {
 } from '@/mocks/seedData'
 import type {
   Account,
+  AdminAccount,
   ApiEnvelope,
   ApiErrorData,
   Batch,
@@ -66,7 +67,9 @@ interface MockState {
   idSeq: number
   currentToken: string | null
   currentAccountId: string | null
-  accounts: Account[]
+  currentSessionRevision: number | null
+  accounts: AdminAccount[]
+  sessionRevisions: Record<string, number>
   passwords: Record<string, string>
   canteens: Canteen[]
   stalls: Stall[]
@@ -90,12 +93,31 @@ function clone<T>(data: T): T {
   return JSON.parse(JSON.stringify(data)) as T
 }
 
-function createInitialPasswords(accounts: Account[]): Record<string, string> {
+function createInitialPasswords(accounts: AdminAccount[]): Record<string, string> {
   const map: Record<string, string> = {}
   for (const acc of accounts) {
     map[acc.loginName] = '123456'
   }
   return map
+}
+
+function createInitialSessionRevisions(accounts: AdminAccount[]): Record<string, number> {
+  const map: Record<string, number> = {}
+  for (const acc of accounts) {
+    map[acc.id] = 0
+  }
+  return map
+}
+
+/** 认证接口（/auth/login、/auth/me）按契约只返回 Account 字段，不暴露后台管理用 version */
+function toAuthAccount(acc: AdminAccount): Account {
+  return {
+    id: acc.id,
+    loginName: acc.loginName,
+    role: acc.role,
+    stallIds: [...acc.stallIds],
+    enabled: acc.enabled,
+  }
 }
 
 function createInitialState(): MockState {
@@ -105,7 +127,9 @@ function createInitialState(): MockState {
     idSeq: 100,
     currentToken: null,
     currentAccountId: null,
+    currentSessionRevision: null,
     accounts,
+    sessionRevisions: createInitialSessionRevisions(accounts),
     passwords: createInitialPasswords(accounts),
     canteens: clone(SEED_CANTEENS),
     stalls: clone(SEED_STALLS),
@@ -334,13 +358,15 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
   let state = createInitialState()
 
   /**
-   * 模拟后端每次请求实时核对数据库中的账号启用态、角色与授权档口。
+   * 模拟后端每次请求实时核对数据库中的账号启用态、角色、授权档口与 session_revision（独立于 version）。
    */
-  function resolveLiveAccount(): Account | null {
+  function resolveLiveAccount(): AdminAccount | null {
     if (!state.currentAccountId) return null
     const live = state.accounts.find((a) => a.id === state.currentAccountId)
-    if (!live || !live.enabled) {
+    const liveRevision = live ? (state.sessionRevisions[live.id] ?? 0) : null
+    if (!live || !live.enabled || state.currentSessionRevision !== liveRevision) {
       state.currentAccountId = null
+      state.currentSessionRevision = null
       state.currentToken = null
       return null
     }
@@ -443,7 +469,8 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         })
       }
       state.currentAccountId = matched.id
-      return buildSuccessResponse(config, matched)
+      state.currentSessionRevision = state.sessionRevisions[matched.id] ?? 0
+      return buildSuccessResponse(config, toAuthAccount(matched))
     }
 
     if (method === 'GET' && path === '/auth/me') {
@@ -451,13 +478,14 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       if (!live) {
         return buildErrorRejection(config, 401, '未登录或会话已失效', { reason: 'LOGIN_REQUIRED' })
       }
-      return buildSuccessResponse(config, live)
+      return buildSuccessResponse(config, toAuthAccount(live))
     }
 
     if (method === 'POST' && path === '/auth/logout') {
       const auth = guardRoles(config, ['STUDENT', 'STAFF', 'ADMIN'])
       if (!auth.ok) return auth.rejection
       state.currentAccountId = null
+      state.currentSessionRevision = null
       state.currentToken = null
       return buildSuccessResponse(config, { loggedOut: true })
     }
@@ -1854,14 +1882,16 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
           reason: 'STATE_CHANGED',
         })
       }
-      const created: Account = {
+      const created: AdminAccount = {
         id: String(4000 + state.accounts.length),
         loginName,
         role,
         stallIds: role === 'STAFF' ? [...new Set(stallIds)] : [],
         enabled: true,
+        version: 0,
       }
       state.accounts.push(created)
+      state.sessionRevisions[created.id] = 0
       state.passwords[created.loginName] = body.initialPassword
       return buildSuccessResponse(config, created)
     }
@@ -1870,13 +1900,38 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
     if (method === 'PUT' && accountUpdateMatch) {
       const auth = guardRoles(config, ['ADMIN'])
       if (!auth.ok) return auth.rejection
-      const target = state.accounts.find((a) => a.id === accountUpdateMatch[1])
-      if (!target) return buildErrorRejection(config, 404, '账号不存在', { reason: 'NOT_FOUND' })
-      const body = parseJsonBody<{ role: Role; enabled: boolean; stallIds: string[] }>(config.data)
-      const stallIds = Array.isArray(body.stallIds) ? [...new Set(body.stallIds)] : []
+      const body = parseJsonBody<{
+        role?: Role
+        enabled?: boolean
+        stallIds?: string[]
+        version?: unknown
+      }>(config.data)
+      if (!isNonNegativeInt(body.version)) {
+        return buildErrorRejection(config, 400, '缺少或无效的账号版本号 version', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      if (
+        (body.role !== 'STUDENT' && body.role !== 'STAFF' && body.role !== 'ADMIN') ||
+        typeof body.enabled !== 'boolean' ||
+        !Array.isArray(body.stallIds)
+      ) {
+        return buildErrorRejection(config, 400, 'role、enabled 与 stallIds 均为必填且类型须合法', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const stallIds = [...new Set(body.stallIds)]
       if ((body.role === 'STUDENT' || body.role === 'ADMIN') && stallIds.length > 0) {
         return buildErrorRejection(config, 400, '学生或平台管理员账号 stallIds 须为空数组', {
           reason: 'INVALID_INPUT',
+        })
+      }
+      const target = state.accounts.find((a) => a.id === accountUpdateMatch[1])
+      if (!target) return buildErrorRejection(config, 404, '账号不存在', { reason: 'NOT_FOUND' })
+      if (body.version !== target.version) {
+        // 乐观锁冲突：账号数据、档口授权、version 与 session_revision 均不修改
+        return buildErrorRejection(config, 409, '账号状态已被更新，请刷新后重新确认', {
+          reason: 'VERSION_CONFLICT',
         })
       }
       const roleChanged = target.role !== body.role
@@ -1886,14 +1941,16 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       target.role = body.role
       target.enabled = body.enabled
       target.stallIds = body.role === 'STAFF' ? stallIds : []
+      target.version += 1
 
-      // 模拟后端禁用/改权/缩减授权档口时立即失效目标账号 Session
-      if (
-        state.currentAccountId === target.id &&
-        (disabledNow || roleChanged || stallsShrunk)
-      ) {
-        state.currentAccountId = null
-        state.currentToken = null
+      // session_revision 独立承担会话失效职责：仅禁用、改角色或缩减授权档口时推进
+      if (disabledNow || roleChanged || stallsShrunk) {
+        state.sessionRevisions[target.id] = (state.sessionRevisions[target.id] ?? 0) + 1
+        if (state.currentAccountId === target.id) {
+          state.currentAccountId = null
+          state.currentSessionRevision = null
+          state.currentToken = null
+        }
       }
       return buildSuccessResponse(config, target)
     }
@@ -1909,8 +1966,10 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       state = createInitialState()
     },
     invalidateSessionForAccount: (accountId: string) => {
+      state.sessionRevisions[accountId] = (state.sessionRevisions[accountId] ?? 0) + 1
       if (state.currentAccountId === accountId) {
         state.currentAccountId = null
+        state.currentSessionRevision = null
         state.currentToken = null
       }
     },

@@ -3,6 +3,7 @@ import { ApiError, createHttpClient, ensureCsrfToken, requestData, setCsrfToken 
 import { createContractMockAdapter } from '@/mocks/contractMock'
 import type {
   Account,
+  AdminAccount,
   Batch,
   Board,
   Canteen,
@@ -488,19 +489,19 @@ export function createApiBundle(m1Client: AxiosInstance, futureClient: AxiosInst
         headers: { 'Idempotency-Key': idempotencyKey },
       }),
 
-    // M1 真实接口：账号与档口权限管理
+    // M1 真实接口：账号与档口权限管理（对齐 openapi-v0.3.0 AdminAccount 乐观锁）
     listAccounts: (params?: { page?: number; pageSize?: number }) =>
-      requestData<PageResult<Account>>(m1Client, {
+      requestData<PageResult<AdminAccount>>(m1Client, {
         method: 'GET',
         url: '/admin/accounts',
         params,
       }),
     /**
-     * 严格基于现有 GET /admin/accounts 分页拉取全部账号，避免只读第一页造成漏查或过期覆盖。
+     * 严格基于现有 GET /admin/accounts 分页拉取全部账号，保留各自快照版本，避免只读第一页造成漏查。
      */
-    listAllAccounts: async (pageSize = 100): Promise<Account[]> => {
+    listAllAccounts: async (pageSize = 100): Promise<AdminAccount[]> => {
       const safeSize = Math.min(100, Math.max(1, Math.trunc(pageSize)))
-      const byId = new Map<string, Account>()
+      const byId = new Map<string, AdminAccount>()
       let page = 1
       const maxPages = 100
       while (page <= maxPages) {
@@ -521,16 +522,16 @@ export function createApiBundle(m1Client: AxiosInstance, futureClient: AxiosInst
       initialPassword: string
       stallIds: string[]
     }) =>
-      requestData<Account>(m1Client, {
+      requestData<AdminAccount>(m1Client, {
         method: 'POST',
         url: '/admin/accounts',
         data: payload,
       }),
     updateAccount: (
       accountId: string,
-      payload: { role: Role; enabled: boolean; stallIds: string[] },
+      payload: { role: Role; enabled: boolean; stallIds: string[]; version: number },
     ) =>
-      requestData<Account>(m1Client, {
+      requestData<AdminAccount>(m1Client, {
         method: 'PUT',
         url: `/admin/accounts/${accountId}`,
         data: payload,

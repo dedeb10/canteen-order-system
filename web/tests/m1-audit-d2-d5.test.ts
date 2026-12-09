@@ -9,6 +9,7 @@ import { ApiError, createHttpClient, getCsrfTokenCache, setCsrfToken } from '@/a
 import { createAppRouter } from '@/router'
 import { useKitchenStore } from '@/stores/kitchen'
 import { useSessionStore } from '@/stores/session'
+import AdminAccountsView from '@/views/admin/AdminAccountsView.vue'
 import AdminDailyMenuView from '@/views/admin/AdminDailyMenuView.vue'
 import AdminStallsView from '@/views/admin/AdminStallsView.vue'
 import { DEFAULT_SERVICE_DATE } from '@/utils/format'
@@ -297,73 +298,181 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
     })
   })
 
-  // ==================== D4：档口授权防覆盖账号状态与完整分页 ====================
-  describe('D4: Stall authorization preserves disabled account state, role, existing stalls and full pagination', () => {
-    it('paginates across all account pages instead of assuming first page contains all accounts', async () => {
+  // ==================== D4：账号乐观锁 version 保护、三入口冲突与分页回归 ====================
+  describe('D4: AdminAccount optimistic locking across toggle, edit dialog, stall auth and pagination', () => {
+    it('paginates across all account pages with version intact and preserves total count', async () => {
       await authApi.login('admin01', '123456')
       const listSpy = vi.spyOn(adminApi, 'listAccounts')
       // 默认种子共 5 个账号，pageSize=2 时需分 3 页拉取完整
+      const firstPage = await adminApi.listAccounts({ page: 1, pageSize: 2 })
+      expect(firstPage.total).toBe(5)
+      expect(firstPage.records).toHaveLength(2)
+      expect(firstPage.records.every((acc) => typeof acc.version === 'number' && acc.version === 0)).toBe(true)
+
+      listSpy.mockClear()
       const all = await adminApi.listAllAccounts(2)
       expect(all).toHaveLength(5)
       expect(all.some((a) => a.loginName === 'admin01')).toBe(true)
+      expect(all.every((a) => Number.isInteger(a.version) && a.version >= 0)).toBe(true)
       expect(listSpy).toHaveBeenCalledTimes(3)
     })
 
-    it('does NOT re-enable a disabled STAFF account or overwrite role/other stalls when updating stall authorization in AdminStallsView', async () => {
+    it('entry A (toggleEnabled): rejects second concurrent disable on same version with 409, never re-enables account, and never auto-retries', async () => {
       await authApi.login('admin01', '123456')
 
-      // 确认 staff_noodle 初始为启用状态，管辖档口 ['9']
-      const initialList = await adminApi.listAllAccounts()
-      const targetStaff = initialList.find((a) => a.loginName === 'staff_noodle')!
-      expect(targetStaff.enabled).toBe(true)
-      expect(targetStaff.stallIds).toEqual(['9'])
-
-      // 1. 管理员打开档口管理页（此时页面首次加载时看到的是初始状态）
       const pinia = createPinia()
       const router = createAppRouter({ history: createMemoryHistory(), pinia })
-      await router.push('/admin/stalls')
+      await router.push('/admin/accounts')
       await router.isReady()
-
-      const wrapper = mount(AdminStallsView, {
-        global: { plugins: [pinia, router] },
-      })
+      const wrapper = mount(AdminAccountsView, { global: { plugins: [pinia, router] } })
       await flushPromises()
 
-      // 2. 打开档口 #7（川湘小炒档）的「关联负责人」弹窗
-      const firstRowBtn = wrapper.findAll('button').find((b) => b.text().includes('关联负责人'))
-      expect(firstRowBtn).toBeTruthy()
-      await firstRowBtn!.trigger('click')
-      await flushPromises()
+      const staff01Before = (await adminApi.listAllAccounts()).find((a) => a.loginName === 'staff01')!
+      expect(staff01Before.enabled).toBe(true)
+      expect(staff01Before.version).toBe(0)
 
-      // 3. 模拟在此期间管理员（另一入口/标签页）禁用了 staff_noodle，且为其新增了档口 #10 授权
-      await adminApi.updateAccount(targetStaff.id, {
+      // 管理员 A 基于相同版本 v0 先点击禁用 -> 成功，version 变为 1
+      const disabledByAdminA = await adminApi.updateAccount(staff01Before.id, {
         role: 'STAFF',
         enabled: false,
-        stallIds: ['9', '10'],
+        stallIds: [...staff01Before.stallIds],
+        version: staff01Before.version,
       })
+      expect(disabledByAdminA.enabled).toBe(false)
+      expect(disabledByAdminA.version).toBe(1)
 
-      // 4. 在档口授权弹窗中勾选 staff_noodle 加入档口 #7 并保存
-      const vm = wrapper.vm as unknown as {
-        selectedManagerIds: string[]
-        saveManagers: () => Promise<void>
-      }
-      vm.selectedManagerIds = Array.from(new Set([...vm.selectedManagerIds, targetStaff.id]))
-      await vm.saveManagers()
+      // 管理员 B 在旧页面视图（仍显示 staff01 为已启用 v0）点击「禁用账号」
+      const updateSpy = vi.spyOn(adminApi, 'updateAccount')
+      const staffRow = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('staff01'))!
+      const toggleBtn = staffRow.findAll('button').find((b) => b.text().includes('禁用账号'))!
+      await toggleBtn.trigger('click')
       await flushPromises()
 
-      // 5. 再次查询账号：必须仍然保持禁用状态、角色 STAFF 不变、原有档口 #9/#10 未被覆盖且新增 #7
-      const afterAccounts = await adminApi.listAllAccounts()
-      const updated = afterAccounts.find((a) => a.id === targetStaff.id)!
-      expect(updated.enabled).toBe(false)
-      expect(updated.role).toBe('STAFF')
-      expect(updated.stallIds.sort()).toEqual(['10', '7', '9'])
+      // 仅发送一次基于用户所见快照（enabled: false, version: 0）的 PUT，无自动重试
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(updateSpy).toHaveBeenCalledWith(staff01Before.id, {
+        role: 'STAFF',
+        enabled: false,
+        stallIds: ['7', '8'],
+        version: 0,
+      })
+      await expect(updateSpy.mock.results[0].value).rejects.toMatchObject({
+        httpStatus: 409,
+        reason: 'VERSION_CONFLICT',
+      })
+
+      // 服务端账号保持禁用且 version=1，绝不会被误重新启用
+      const staff01Final = (await adminApi.listAllAccounts()).find((a) => a.id === staff01Before.id)!
+      expect(staff01Final.enabled).toBe(false)
+      expect(staff01Final.version).toBe(1)
+
+      // 页面明确提示 409 冲突，并已刷新出最新禁用状态与 v1
+      expect(wrapper.text()).toContain('409 VERSION_CONFLICT')
+      expect(wrapper.text()).toContain('v1')
       wrapper.unmount()
     })
 
-    it('skips accounts whose role concurrently changed away from STAFF instead of overwriting them', async () => {
+    it('entry B (edit dialog): invalidates stale edit session on 409 when another admin modifies role or enabled, blocks resubmission with old form, and reloads latest data', async () => {
       await authApi.login('admin01', '123456')
-      const initialList = await adminApi.listAllAccounts()
-      const targetStaff = initialList.find((a) => a.loginName === 'staff_noodle')!
+
+      const pinia = createPinia()
+      const router = createAppRouter({ history: createMemoryHistory(), pinia })
+      await router.push('/admin/accounts')
+      await router.isReady()
+      const wrapper = mount(AdminAccountsView, { global: { plugins: [pinia, router] } })
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        accounts: Array<{ id: string; loginName: string; role: string; enabled: boolean; version: number }>
+        editDialogVisible: boolean
+        editingAccount: { id: string; role: string; enabled: boolean; stallIds: string[]; version: number } | null
+        editSessionStale: boolean
+        editForm: { role: 'STUDENT' | 'STAFF' | 'ADMIN'; enabled: boolean; stallIds: string[] }
+        saveAccountEdit: () => Promise<void>
+      }
+
+      // 打开 staff_noodle 的编辑弹窗（记录快照 version=0）
+      const noodleRow = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('staff_noodle'))!
+      await noodleRow.findAll('button').find((b) => b.text().includes('编辑权限'))!.trigger('click')
+      await flushPromises()
+
+      expect(vm.editDialogVisible).toBe(true)
+      expect(vm.editingAccount?.version).toBe(0)
+      expect(vm.editSessionStale).toBe(false)
+
+      // 另一管理员并发修改 role=ADMIN、enabled=false，version 推进为 1
+      await adminApi.updateAccount(vm.editingAccount!.id, {
+        role: 'ADMIN',
+        enabled: false,
+        stallIds: [],
+        version: 0,
+      })
+
+      const updateSpy = vi.spyOn(adminApi, 'updateAccount')
+      vm.editForm.stallIds = ['9', '7']
+      const saveBtn = wrapper
+        .findAll('.el-dialog button')
+        .find((b) => b.text().includes('保存更改'))!
+      await saveBtn.trigger('click')
+      await flushPromises()
+
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(updateSpy).toHaveBeenCalledWith(vm.editingAccount!.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['9', '7'],
+        version: 0,
+      })
+      await expect(updateSpy.mock.results[0].value).rejects.toMatchObject({
+        httpStatus: 409,
+        reason: 'VERSION_CONFLICT',
+      })
+
+      // 旧表单立即失效，未偷换新 version，不会自动或手动二次提交
+      expect(vm.editSessionStale).toBe(true)
+      expect(vm.editingAccount?.version).toBe(0)
+      expect(saveBtn.attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('409 VERSION_CONFLICT')
+
+      await saveBtn.trigger('click')
+      await vm.saveAccountEdit()
+      await flushPromises()
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+
+      // 列表已刷新至另一管理员的最新修改，且服务端未被覆盖
+      const latestInList = vm.accounts.find((a) => a.loginName === 'staff_noodle')!
+      expect(latestInList.role).toBe('ADMIN')
+      expect(latestInList.enabled).toBe(false)
+      expect(latestInList.version).toBe(1)
+
+      // 关闭并重新打开编辑弹窗 -> 回显最新服务端数据与新 version
+      const closeBtn = wrapper
+        .findAll('.el-dialog button')
+        .find((b) => b.text().includes('关闭并重新选择'))!
+      await closeBtn.trigger('click')
+      await flushPromises()
+      const refreshedRow = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('staff_noodle'))!
+      await refreshedRow.findAll('button').find((b) => b.text().includes('编辑权限'))!.trigger('click')
+      await flushPromises()
+
+      expect(vm.editSessionStale).toBe(false)
+      expect(vm.editingAccount?.version).toBe(1)
+      expect(vm.editForm.role).toBe('ADMIN')
+      expect(vm.editForm.enabled).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('entry C (stall auth): preserves disabled state, role and other stalls on normal snapshot save, and rejects post-GET concurrent update with 409 without overwriting B', async () => {
+      await authApi.login('admin01', '123456')
+
+      // 场景 1：账号在打开弹窗前已被禁用且管辖 ['9', '10'] -> 正常基于最新快照 version 更新档口授权，保持禁用与其他档口
+      const initialNoodle = (await adminApi.listAllAccounts()).find((a) => a.loginName === 'staff_noodle')!
+      await adminApi.updateAccount(initialNoodle.id, {
+        role: 'STAFF',
+        enabled: false,
+        stallIds: ['9', '10'],
+        version: initialNoodle.version,
+      })
 
       const pinia = createPinia()
       const router = createAppRouter({ history: createMemoryHistory(), pinia })
@@ -372,29 +481,164 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
       const wrapper = mount(AdminStallsView, { global: { plugins: [pinia, router] } })
       await flushPromises()
 
-      const firstRowBtn = wrapper.findAll('button').find((b) => b.text().includes('关联负责人'))
-      await firstRowBtn!.trigger('click')
-      await flushPromises()
-
-      // 并发将其角色改为 ADMIN（stallIds 清空）
-      await adminApi.updateAccount(targetStaff.id, {
-        role: 'ADMIN',
-        enabled: true,
-        stallIds: [],
-      })
-
       const vm = wrapper.vm as unknown as {
         selectedManagerIds: string[]
+        managerDialogStale: boolean
         saveManagers: () => Promise<void>
       }
-      vm.selectedManagerIds = Array.from(new Set([...vm.selectedManagerIds, targetStaff.id]))
+
+      const openFirstStallManagers = async () => {
+        const firstRowBtn = wrapper.findAll('button').find((b) => b.text().includes('关联负责人'))!
+        await firstRowBtn.trigger('click')
+        await flushPromises()
+      }
+
+      await openFirstStallManagers()
+      vm.selectedManagerIds = Array.from(new Set([...vm.selectedManagerIds, initialNoodle.id]))
       await vm.saveManagers()
       await flushPromises()
 
-      const latest = (await adminApi.listAllAccounts()).find((a) => a.id === targetStaff.id)!
-      expect(latest.role).toBe('ADMIN')
-      expect(latest.stallIds).toEqual([])
-      expect(wrapper.text()).toContain('角色已变更')
+      const afterNormalSave = (await adminApi.listAllAccounts()).find((a) => a.id === initialNoodle.id)!
+      expect(afterNormalSave.enabled).toBe(false)
+      expect(afterNormalSave.role).toBe('STAFF')
+      expect(afterNormalSave.stallIds.sort()).toEqual(['10', '7', '9'])
+      expect(afterNormalSave.version).toBe(2)
+
+      // 场景 2：A 完成打开弹窗的最后一次 GET（取得 version=2），随后 B 修改目标账号（改角色/启用态/档口，推进至 version=3），A 再提交旧 PUT
+      await openFirstStallManagers()
+      await adminApi.updateAccount(initialNoodle.id, {
+        role: 'ADMIN',
+        enabled: true,
+        stallIds: [],
+        version: 2,
+      })
+
+      const updateSpy = vi.spyOn(adminApi, 'updateAccount')
+      vm.selectedManagerIds = vm.selectedManagerIds.filter((id) => id !== initialNoodle.id)
+      await vm.saveManagers()
+      await flushPromises()
+
+      // A 使用旧快照 version=2 发起 PUT 并收到 409，无自动重试
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(updateSpy).toHaveBeenCalledWith(initialNoodle.id, {
+        role: 'STAFF',
+        enabled: false,
+        stallIds: ['9', '10'],
+        version: 2,
+      })
+      await expect(updateSpy.mock.results[0].value).rejects.toMatchObject({
+        httpStatus: 409,
+        reason: 'VERSION_CONFLICT',
+      })
+      expect(vm.managerDialogStale).toBe(true)
+
+      // 再次点击保存不会发出第二次 PUT
+      await vm.saveManagers()
+      await flushPromises()
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+
+      // B 的角色、启用态与其他档口授权完全未被覆盖
+      const afterConflict = (await adminApi.listAllAccounts()).find((a) => a.id === initialNoodle.id)!
+      expect(afterConflict.role).toBe('ADMIN')
+      expect(afterConflict.enabled).toBe(true)
+      expect(afterConflict.stallIds).toEqual([])
+      expect(afterConflict.version).toBe(3)
+      wrapper.unmount()
+    })
+
+    it('entry C (batch partial success): stops immediately on 409 for account B after A succeeds, leaves C unsubmitted, reports A/B/C explicitly, refreshes list, and does not auto-retry', async () => {
+      await authApi.login('admin01', '123456')
+
+      const accA = await adminApi.createAccount({
+        loginName: 'staff_batch_a',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['9'],
+      })
+      const accB = await adminApi.createAccount({
+        loginName: 'staff_batch_b',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['9'],
+      })
+      const accC = await adminApi.createAccount({
+        loginName: 'staff_batch_c',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['9'],
+      })
+
+      const pinia = createPinia()
+      const router = createAppRouter({ history: createMemoryHistory(), pinia })
+      await router.push('/admin/stalls')
+      await router.isReady()
+      const wrapper = mount(AdminStallsView, { global: { plugins: [pinia, router] } })
+      await flushPromises()
+
+      // A 打开档口 #7 授权弹窗，完成最后一次 GET，冻结 A/B/C 均为 version=0 的快照
+      const firstRowBtn = wrapper.findAll('button').find((b) => b.text().includes('关联负责人'))!
+      await firstRowBtn.trigger('click')
+      await flushPromises()
+
+      // 另一管理员并发修改账号 B（改启用态并扩展其他档口 #10，推进 version=1）
+      await adminApi.updateAccount(accB.id, {
+        role: 'STAFF',
+        enabled: false,
+        stallIds: ['9', '10'],
+        version: 0,
+      })
+
+      const updateSpy = vi.spyOn(adminApi, 'updateAccount')
+      const listSpy = vi.spyOn(adminApi, 'listAccounts')
+
+      const vm = wrapper.vm as unknown as {
+        selectedManagerIds: string[]
+        managerDialogStale: boolean
+        saveManagers: () => Promise<void>
+      }
+      // 依次勾选 A、B、C 加入档口 #7 并保存
+      vm.selectedManagerIds = [...vm.selectedManagerIds, accA.id, accB.id, accC.id]
+      await vm.saveManagers()
+      await flushPromises()
+
+      // 仅发出了 A（成功）与 B（409 冲突）两次 PUT；C 未提交且无任何自动重试
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      expect(updateSpy.mock.calls[0][0]).toBe(accA.id)
+      expect(updateSpy.mock.calls[0][1].version).toBe(0)
+      expect(updateSpy.mock.calls[1][0]).toBe(accB.id)
+      expect(updateSpy.mock.calls[1][1].version).toBe(0)
+      await expect(updateSpy.mock.results[1].value).rejects.toMatchObject({
+        httpStatus: 409,
+        reason: 'VERSION_CONFLICT',
+      })
+
+      // 明确报告 A 已成功、B 版本冲突、C 尚未提交，并已刷新账号列表
+      const text = wrapper.text()
+      expect(text).toContain('已成功：staff_batch_a')
+      expect(text).toContain('版本冲突：staff_batch_b')
+      expect(text).toContain('尚未提交：staff_batch_c')
+      expect(text).toContain('已停止本轮剩余提交')
+      expect(listSpy).toHaveBeenCalled()
+      expect(vm.managerDialogStale).toBe(true)
+
+      // 再次点击保存不会自动或重复提交 B 或 C
+      await vm.saveManagers()
+      await flushPromises()
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+
+      // 验证最终服务端状态：A 已更新(v1)，B 保留并发修改未被覆盖(v1, disabled, ['9','10'])，C 保持未提交原状(v0, ['9'])
+      const finalAccounts = await adminApi.listAllAccounts()
+      const finalA = finalAccounts.find((a) => a.id === accA.id)!
+      const finalB = finalAccounts.find((a) => a.id === accB.id)!
+      const finalC = finalAccounts.find((a) => a.id === accC.id)!
+      expect(finalA.stallIds.sort()).toEqual(['7', '9'])
+      expect(finalA.version).toBe(1)
+      expect(finalB.enabled).toBe(false)
+      expect(finalB.stallIds.sort()).toEqual(['10', '9'])
+      expect(finalB.version).toBe(1)
+      expect(finalC.stallIds).toEqual(['9'])
+      expect(finalC.version).toBe(0)
+
       wrapper.unmount()
     })
   })

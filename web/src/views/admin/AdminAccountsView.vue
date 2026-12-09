@@ -2,18 +2,19 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { adminApi } from '@/api/client'
 import { ApiError } from '@/api/http'
-import type { Account, Role, Stall } from '@/types/api'
+import type { AdminAccount, Role, Stall } from '@/types/api'
 import { ROLE_LABELS } from '@/utils/format'
 
-const accounts = ref<Account[]>([])
+const accounts = ref<AdminAccount[]>([])
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
 const stalls = ref<Stall[]>([])
 const roleFilter = ref<Role | ''>('')
 const loading = ref(false)
+const busyAccountId = ref<string | null>(null)
 const saving = ref(false)
-const feedback = ref<{ type: 'success' | 'error'; text: string } | null>(null)
+const feedback = ref<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null)
 
 const createDialogVisible = ref(false)
 const createFormError = ref('')
@@ -30,7 +31,8 @@ const createForm = reactive<{
 })
 
 const editDialogVisible = ref(false)
-const editingAccount = ref<Account | null>(null)
+const editingAccount = ref<AdminAccount | null>(null)
+const editSessionStale = ref(false)
 const editFormError = ref('')
 const editForm = reactive<{ role: Role; enabled: boolean; stallIds: string[] }>({
   role: 'STAFF',
@@ -53,7 +55,7 @@ function formatErr(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback
 }
 
-async function loadData() {
+async function loadData(preserveFeedback = false): Promise<{ ok: boolean; errorText?: string }> {
   loading.value = true
   try {
     const [accPage, canteens] = await Promise.all([
@@ -64,8 +66,13 @@ async function loadData() {
     total.value = accPage.total
     const nested = await Promise.all(canteens.map((c) => adminApi.listStalls(c.id)))
     stalls.value = nested.flat()
+    return { ok: true }
   } catch (err) {
-    feedback.value = { type: 'error', text: formatErr(err, '加载账号列表失败') }
+    const errorText = formatErr(err, '加载账号列表失败')
+    if (!preserveFeedback) {
+      feedback.value = { type: 'error', text: errorText }
+    }
+    return { ok: false, errorText }
   } finally {
     loading.value = false
   }
@@ -80,8 +87,13 @@ function openCreateDialog() {
   createDialogVisible.value = true
 }
 
-function openEditDialog(acc: Account) {
-  editingAccount.value = acc
+function openEditDialog(acc: AdminAccount) {
+  // 保留打开弹窗时刻的完整账号快照（含 role/enabled/stallIds/version），严禁提交时偷换新版本
+  editingAccount.value = {
+    ...acc,
+    stallIds: [...acc.stallIds],
+  }
+  editSessionStale.value = false
   editForm.role = acc.role
   editForm.enabled = acc.enabled
   editForm.stallIds = [...acc.stallIds]
@@ -89,25 +101,45 @@ function openEditDialog(acc: Account) {
   editDialogVisible.value = true
 }
 
-async function toggleEnabled(acc: Account) {
+function closeEditDialog() {
+  editDialogVisible.value = false
+  editingAccount.value = null
+  editSessionStale.value = false
+  editFormError.value = ''
+}
+
+async function toggleEnabled(acc: AdminAccount) {
+  if (busyAccountId.value === acc.id) return
+  // 操作意图与提交版本均严格以用户点击时看到的账号快照为准，禁止先 GET 再对最新状态取反
+  const targetEnabled = !acc.enabled
+  busyAccountId.value = acc.id
   feedback.value = null
   try {
-    // 提交完整 PUT 前拉取最新账号状态，避免覆盖并发修改的 role 或 stallIds
-    const allLatest = await adminApi.listAllAccounts()
-    const latest = allLatest.find((item) => item.id === acc.id) ?? acc
-    const nextEnabled = !latest.enabled
-    await adminApi.updateAccount(latest.id, {
-      role: latest.role,
-      enabled: nextEnabled,
-      stallIds: latest.role === 'STAFF' ? latest.stallIds : [],
+    await adminApi.updateAccount(acc.id, {
+      role: acc.role,
+      enabled: targetEnabled,
+      stallIds: acc.role === 'STAFF' ? [...acc.stallIds] : [],
+      version: acc.version,
     })
     feedback.value = {
       type: 'success',
-      text: `账号 ${latest.loginName} 已${nextEnabled ? '恢复启用' : '禁用（服务端将立即失效其现有 Session）'}`,
+      text: `账号 ${acc.loginName} 已${targetEnabled ? '恢复启用' : '禁用（服务端将立即失效其现有 Session）'}`,
     }
-    await loadData()
+    await loadData(true)
   } catch (err) {
-    feedback.value = { type: 'error', text: formatErr(err, '更新账号状态失败') }
+    if (err instanceof ApiError && err.httpStatus === 409 && err.reason === 'VERSION_CONFLICT') {
+      const refreshResult = await loadData(true)
+      feedback.value = {
+        type: 'error',
+        text: refreshResult.ok
+          ? `版本冲突（409 VERSION_CONFLICT）：账号 ${acc.loginName} 已被其他管理员修改，未执行${targetEnabled ? '启用' : '禁用'}操作。已刷新最新账号列表，请核对最新状态后重新确认。`
+          : `版本冲突（409 VERSION_CONFLICT）：账号 ${acc.loginName} 已被其他管理员修改，未执行${targetEnabled ? '启用' : '禁用'}操作；刷新列表失败（${refreshResult.errorText || '网络异常'}），请手动刷新后核对。`,
+      }
+    } else {
+      feedback.value = { type: 'error', text: formatErr(err, '更新账号状态失败') }
+    }
+  } finally {
+    busyAccountId.value = null
   }
 }
 
@@ -134,7 +166,7 @@ async function createNewAccount() {
     })
     createDialogVisible.value = false
     feedback.value = { type: 'success', text: `已创建本地账号「${loginName}」` }
-    await loadData()
+    await loadData(true)
   } catch (err) {
     createFormError.value = formatErr(err, '创建账号失败')
   } finally {
@@ -143,24 +175,41 @@ async function createNewAccount() {
 }
 
 async function saveAccountEdit() {
-  if (!editingAccount.value) return
+  if (!editDialogVisible.value || !editingAccount.value || editSessionStale.value || saving.value) {
+    return
+  }
+  const snapshot = editingAccount.value
   editFormError.value = ''
   saving.value = true
   feedback.value = null
   try {
-    await adminApi.updateAccount(editingAccount.value.id, {
+    await adminApi.updateAccount(snapshot.id, {
       role: editForm.role,
       enabled: editForm.enabled,
-      stallIds: editForm.role === 'STAFF' ? editForm.stallIds : [],
+      stallIds: editForm.role === 'STAFF' ? [...editForm.stallIds] : [],
+      version: snapshot.version,
     })
     editDialogVisible.value = false
+    editingAccount.value = null
+    editSessionStale.value = false
     feedback.value = {
       type: 'success',
-      text: `已更新账号「${editingAccount.value.loginName}」的角色与档口权限`,
+      text: `已更新账号「${snapshot.loginName}」的角色与档口权限`,
     }
-    await loadData()
+    await loadData(true)
   } catch (err) {
-    editFormError.value = formatErr(err, '更新账号权限失败')
+    if (err instanceof ApiError && err.httpStatus === 409 && err.reason === 'VERSION_CONFLICT') {
+      // 收到 409 冲突立即使当前旧编辑会话失效，禁止将最新 version 填入旧表单再次提交
+      editSessionStale.value = true
+      const refreshResult = await loadData(true)
+      const msg = refreshResult.ok
+        ? `版本冲突（409 VERSION_CONFLICT）：账号「${snapshot.loginName}」已被其他管理员修改，当前编辑会话已失效。已刷新最新账号列表，请关闭窗口后重新打开最新数据并确认。`
+        : `版本冲突（409 VERSION_CONFLICT）：账号「${snapshot.loginName}」已被其他管理员修改，当前编辑会话已失效；刷新列表失败（${refreshResult.errorText || '网络异常'}），请关闭窗口并手动刷新后再重新打开。`
+      editFormError.value = msg
+      feedback.value = { type: 'error', text: msg }
+    } else {
+      editFormError.value = formatErr(err, '更新账号权限失败')
+    }
   } finally {
     saving.value = false
   }
@@ -171,7 +220,7 @@ function handlePageChange(nextPage: number) {
   void loadData()
 }
 
-onMounted(loadData)
+onMounted(() => loadData())
 </script>
 
 <template>
@@ -186,7 +235,7 @@ onMounted(loadData)
         <span class="total-hint tabular-nums">共 {{ total }} 个本地账号</span>
       </div>
       <div class="filter-right">
-        <el-button :loading="loading" @click="loadData">刷新</el-button>
+        <el-button :loading="loading" @click="loadData()">刷新</el-button>
         <el-button type="primary" @click="openCreateDialog">创建本地账号</el-button>
       </div>
     </div>
@@ -231,15 +280,21 @@ onMounted(loadData)
             </el-tag>
           </template>
         </el-table-column>
+        <el-table-column label="版本" width="80">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain" class="tabular-nums">v{{ row.version }}</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="210" align="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="openEditDialog(row as Account)">
+            <el-button link type="primary" @click="openEditDialog(row as AdminAccount)">
               编辑权限
             </el-button>
             <el-button
               link
               :type="row.enabled ? 'warning' : 'success'"
-              @click="toggleEnabled(row as Account)"
+              :disabled="busyAccountId === row.id"
+              @click="toggleEnabled(row as AdminAccount)"
             >
               {{ row.enabled ? '禁用账号' : '恢复启用' }}
             </el-button>
@@ -298,31 +353,51 @@ onMounted(loadData)
     </el-dialog>
 
     <!-- 编辑角色与授权档口弹窗 -->
-    <el-dialog v-model="editDialogVisible" title="编辑账号角色与档口权限" width="450px">
+    <el-dialog
+      v-model="editDialogVisible"
+      title="编辑账号角色与档口权限"
+      width="450px"
+      @closed="closeEditDialog"
+    >
       <el-form v-if="editingAccount" label-position="top">
         <el-form-item label="账号">
           <strong>{{ editingAccount.loginName }}（ID: {{ editingAccount.id }}）</strong>
+          <span class="ver-note tabular-nums">打开时版本 v{{ editingAccount.version }}</span>
         </el-form-item>
         <el-form-item label="身份角色">
-          <el-select v-model="editForm.role" style="width: 100%">
+          <el-select v-model="editForm.role" :disabled="editSessionStale" style="width: 100%">
             <el-option label="学生 (STUDENT)" value="STUDENT" />
             <el-option label="档口工作人员 (STAFF)" value="STAFF" />
             <el-option label="平台管理员 (ADMIN)" value="ADMIN" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="editForm.role === 'STAFF'" label="授权档口（多选）">
-          <el-select v-model="editForm.stallIds" multiple style="width: 100%">
+          <el-select v-model="editForm.stallIds" multiple :disabled="editSessionStale" style="width: 100%">
             <el-option v-for="s in stalls" :key="s.id" :label="`#${s.id} ${s.name}`" :value="s.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="启用状态">
-          <el-switch v-model="editForm.enabled" active-text="启用" inactive-text="禁用" />
+          <el-switch
+            v-model="editForm.enabled"
+            :disabled="editSessionStale"
+            active-text="启用"
+            inactive-text="禁用"
+          />
         </el-form-item>
         <el-alert v-if="editFormError" :title="editFormError" type="error" show-icon :closable="false" />
       </el-form>
       <template #footer>
-        <el-button @click="editDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveAccountEdit">保存更改</el-button>
+        <el-button @click="closeEditDialog">
+          {{ editSessionStale ? '关闭并重新选择' : '取消' }}
+        </el-button>
+        <el-button
+          type="primary"
+          :loading="saving"
+          :disabled="editSessionStale"
+          @click="saveAccountEdit"
+        >
+          保存更改
+        </el-button>
       </template>
     </el-dialog>
   </section>
@@ -376,6 +451,12 @@ onMounted(loadData)
 .muted-text {
   font-size: 12px;
   color: #9ca3af;
+}
+
+.ver-note {
+  margin-left: 8px;
+  font-size: 12px;
+  color: #6b7280;
 }
 
 .pagination-row {

@@ -43,7 +43,8 @@ public class SecurityConfig {
         String[] publicReads = {"/api/health", "/api/v1/auth/csrf", "/api/v1/canteens",
                 "/api/v1/canteens/{canteenId}/stalls", "/api/v1/stalls/{stallId}/menu",
                 "/api/v1/menu-items/{menuItemId}", "/swagger-ui.html", "/swagger-ui/**",
-                "/v3/api-docs", "/v3/api-docs/swagger-config", "/openapi/openapi-v0.2.0.json"};
+                "/v3/api-docs", "/v3/api-docs/swagger-config",
+                "/openapi/openapi-m1-release.json", "/openapi/openapi-v0.2.0.json"};
 
         return http
                 .cors(cors -> cors.configurationSource(corsSource))

@@ -103,14 +103,14 @@ class M0IntegrationTest {
     }
 
     @Test
-    void swaggerUiExposesTheRunningApiAndTheDesignContract() {
+    void swaggerUiDefaultsToTheReleaseContractAndRetainsTheHistoricalContract() {
         assertThat(http.getForObject("/swagger-ui/index.html", String.class)).contains("swagger-ui");
         var config = http.getForObject("/v3/api-docs/swagger-config", JsonNode.class);
+        assertThat(config.path("urls.primaryName").asText()).isEqualTo("M1 Release");
         assertThat(config.path("urls")).extracting(n -> n.path("url").asText())
-                .containsExactlyInAnyOrder("/v3/api-docs", "/openapi/openapi-v0.2.0.json");
-        var live = http.getForObject("/v3/api-docs", JsonNode.class);
-        assertThat(live.path("paths").fieldNames()).toIterable()
-                .contains("/api/health", "/api/v1/auth/csrf");
+                .containsExactlyInAnyOrder("/openapi/openapi-m1-release.json", "/openapi/openapi-v0.2.0.json");
+        assertThat(http.getForObject("/openapi/openapi-m1-release.json", JsonNode.class).at("/info/version").asText())
+                .isEqualTo("0.3.0-m1");
         var contract = http.getForObject("/openapi/openapi-v0.2.0.json", JsonNode.class);
         assertThat(contract.at("/info/version").asText()).isEqualTo("0.2.0");
         assertThat(contract.at("/servers/0/url").asText()).isEqualTo("/api/v1");

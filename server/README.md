@@ -1,6 +1,6 @@
 # 后端启动与验收
 
-以下 PowerShell 命令在仓库根目录执行。需要 JDK 21、Maven 3.9.4 和 MySQL 8.0。Maven 从同一工作树的 `db/migration/` 和 `docs/api/` 读取迁移脚本与共享契约，打包后的 JAR 可以独立运行。
+以下 PowerShell 命令在仓库根目录执行。需要 JDK 21、Maven 3.9.4、Git 和 MySQL 8.0。Maven 从 `db/migration/` 读取迁移脚本，并从 `pom.xml` 固定的契约提交打包发布文件。若本地仅获取了后端单分支，先执行 `git fetch origin docs/m1-openapi-v0.3.0` 取得该提交。打包后的 JAR 可以独立运行。
 
 ## 准备数据库
 
@@ -35,9 +35,10 @@ java -jar server/target/canteen-order-system-0.1.0.jar --spring.profiles.active=
 | 当前会话的 CSRF token | `http://localhost:8081/api/v1/auth/csrf` |
 | Swagger UI | `http://localhost:8081/swagger-ui/index.html` |
 | M1 运行时 OpenAPI | `http://localhost:8081/v3/api-docs` |
-| 共享设计契约 | `http://localhost:8081/openapi/openapi-v0.2.0.json` |
+| M1 Release Contract | `http://localhost:8081/openapi/openapi-m1-release.json` |
+| 历史 v0.2.0 契约 | `http://localhost:8081/openapi/openapi-v0.2.0.json` |
 
-Swagger UI 可切换当前已实现的接口与 v0.2.0 设计契约。`GET /api/health` 检查进程存活。数据库连通性由启动迁移和集成测试验证。
+Swagger UI 默认加载 M1 Release Contract。SpringDoc 扫描 Controller 后校对路径、方法和操作名，使用同一份发布契约呈现请求、响应和权限定义。`GET /api/health` 检查进程存活。数据库连通性由启动迁移和集成测试验证。
 
 ## 浏览器会话
 

@@ -7,6 +7,8 @@ import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
@@ -15,6 +17,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -41,6 +44,7 @@ class M1IntegrationTest {
     @Autowired PasswordEncoder passwords;
     @Autowired JdbcIndexedSessionRepository sessions;
     @Autowired Flyway flyway;
+    @Autowired ObjectMapper json;
     private final String password = UUID.randomUUID().toString();
     private Browser admin;
 
@@ -417,36 +421,56 @@ class M1IntegrationTest {
     }
 
     @Test
-    void migrationAndGeneratedDocumentationAreReady() {
+    void migrationAndGeneratedDocumentationAreReady() throws Exception {
         flyway.validate();
         assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).contains("1", "2", "3");
+        JsonNode release;
+        try (var file = new ClassPathResource("static/openapi/openapi-m1-release.json").getInputStream()) {
+            release = json.readTree(file);
+        }
         var generated = http.getForObject("/v3/api-docs", JsonNode.class);
+        sortRequiredFields(release);
+        sortRequiredFields(generated);
+        assertThat(generated).isEqualTo(release);
         var api = generated.path("paths");
-        var contract = http.getForObject("/openapi/openapi-v0.2.0.json", JsonNode.class).path("paths");
         assertThat(api.size()).isEqualTo(21);
-        assertThat(api.properties().stream().mapToInt(entry -> entry.getValue().size()).sum()).isEqualTo(27);
-        api.properties().stream().filter(entry -> !entry.getKey().equals("/api/health"))
-                .forEach(entry -> entry.getValue().properties().forEach(operation -> {
-                    var expected = contract.path(entry.getKey().substring("/api/v1".length())).path(operation.getKey());
-                    assertThat(operation.getValue().path("operationId").asText()).isNotBlank()
-                            .isEqualTo(expected.path("operationId").asText());
-                    if (operation.getKey().equals("post") || operation.getKey().equals("put")) {
-                        assertThat(operation.getValue().path("parameters")).anyMatch(parameter ->
-                                parameter.path("name").asText().equals("X-CSRF-Token")
-                                        && parameter.path("required").asBoolean());
-                    }
-                }));
-        var updateRef = api.path("/api/v1/admin/accounts/{accountId}")
-                .at("/put/requestBody/content/application~1json/schema/$ref").asText();
-        assertThat(updateRef).startsWith("#/components/schemas/");
-        var updateSchema = generated.at(updateRef.substring(1));
-        assertThat(updateSchema.path("required")).extracting(JsonNode::asText).contains("version");
+        assertThat(api.valueStream().flatMap(JsonNode::valueStream)
+                .filter(operation -> operation.has("operationId")).count()).isEqualTo(27);
+        assertThat(api.propertyStream().map(Map.Entry::getKey)).noneMatch(path ->
+                path.equals("/auth/register") || path.contains("/daily-menus"));
+
+        var update = api.path("/admin/accounts/{accountId}").path("put");
+        var updateSchema = update.at("/requestBody/content/application~1json/schema");
+        assertThat(updateSchema.path("required")).extracting(JsonNode::asText)
+                .containsExactlyInAnyOrder("role", "enabled", "stallIds", "version");
         assertThat(updateSchema.at("/properties/version/type").asText()).isEqualTo("integer");
         assertThat(updateSchema.at("/properties/version/format").asText()).isEqualTo("int64");
         assertThat(updateSchema.at("/properties/version/minimum").asLong(-1)).isZero();
-        var adminSchema = generated.at("/components/schemas/AdminAccount");
-        assertThat(adminSchema.path("required")).extracting(JsonNode::asText).contains("version");
-        assertThat(adminSchema.at("/properties/version/format").asText()).isEqualTo("int64");
+        var responses = update.path("responses");
+        assertThat(responses.propertyStream().map(Map.Entry::getKey)).contains("200", "400", "404", "409");
+        assertThat(responses.at("/200/content/application~1json/schema/properties/data/$ref").asText())
+                .isEqualTo("#/components/schemas/AdminAccount");
+        assertThat(generated.at("/components/schemas/AdminAccount/allOf/1/required"))
+                .extracting(JsonNode::asText).contains("version");
+        assertThat(responses.at("/400/$ref").asText()).isEqualTo("#/components/responses/InvalidInput");
+        assertThat(responses.at("/404/$ref").asText()).isEqualTo("#/components/responses/NotFound");
+        assertThat(responses.at("/409/content/application~1json/schema/allOf/1/properties/data/properties/reason/enum"))
+                .extracting(JsonNode::asText).containsExactly("VERSION_CONFLICT");
+        for (var operation : List.of(api.path("/auth/login").path("post"), api.path("/auth/me").path("get"))) {
+            assertThat(operation.at("/responses/200/content/application~1json/schema/properties/data/$ref").asText())
+                    .isEqualTo("#/components/schemas/Account");
+        }
+        assertThat(generated.at("/components/schemas/Account/properties/version").isMissingNode()).isTrue();
+    }
+
+    private static void sortRequiredFields(JsonNode node) {
+        // Swagger 的 Schema 模型会排序 required，字段顺序不影响校验语义。
+        if (node.get("required") instanceof ArrayNode required) {
+            var sorted = required.valueStream().map(JsonNode::asText).sorted().toList();
+            required.removeAll();
+            sorted.forEach(required::add);
+        }
+        node.elements().forEachRemaining(M1IntegrationTest::sortRequiredFields);
     }
 
     private Browser login(String name) {

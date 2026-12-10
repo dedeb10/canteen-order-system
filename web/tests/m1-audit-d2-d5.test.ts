@@ -1037,5 +1037,244 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
 
       wrapper.unmount()
     })
+
+    it('[MIN-02] invalidates stale edit session on 409 STATE_CHANGED in handleUpdate, blocks second PUT, refreshes menu, and initializes reopened edit with latest server values', async () => {
+      await authApi.login('staff01', '123456')
+
+      const pinia = createPinia()
+      const router = createAppRouter({ history: createMemoryHistory(), pinia })
+      await router.push('/admin/daily-menu')
+      await router.isReady()
+      const wrapper = mount(AdminDailyMenuView, { global: { plugins: [pinia, router] } })
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        menuItems: Array<{
+          id: string
+          unitPriceFen: number
+          quota: number
+          onSale: boolean
+          version: number
+        }>
+        editDialog: boolean
+        editingItem: {
+          id: string
+          unitPriceFen: number
+          quota: number
+          onSale: boolean
+          version: number
+        } | null
+        editSessionStale: boolean
+        editForm: { priceYuan: number; quota: number; onSale: boolean }
+        handleUpdate: () => Promise<void>
+      }
+
+      const findEditButtonForItem81 = () => {
+        const row = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('原味蛋炒饭'))
+        expect(row).toBeDefined()
+        const btn = row!.findAll('button').find((b) => b.text().includes('调价/调额'))
+        expect(btn).toBeDefined()
+        return btn!
+      }
+      const findDialogButton = (label: string) => {
+        const btn = wrapper.findAll('.el-dialog button').find((b) => b.text().includes(label))
+        expect(btn).toBeDefined()
+        return btn!
+      }
+
+      // 1. 打开菜单项 81 编辑窗口，记录原始状态（12.00 元、配额 60、启售中、v1）
+      const original = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+      await findEditButtonForItem81().trigger('click')
+      await flushPromises()
+      expect(vm.editDialog).toBe(true)
+      expect(vm.editSessionStale).toBe(false)
+      expect(vm.editingItem?.version).toBe(original.version)
+
+      // 2. 模拟服务端该菜单项状态已发生变更（如占用/售价/配额/启售态变化至最新状态 v2）
+      await adminApi.updateMenuItem('7', '81', {
+        unitPriceFen: 1450,
+        quota: 50,
+        onSale: false,
+        version: original.version,
+      })
+
+      // 通过真实 HTTP 响应封包模拟首次 PUT 返回标准 409 STATE_CHANGED，后续 GET 刷新与重开后 PUT 均走真实契约 Mock
+      const baseAdapter = http.defaults.adapter as AxiosAdapter
+      let interceptedFirstPut = false
+      http.defaults.adapter = async (config) => {
+        if (
+          !interceptedFirstPut &&
+          (config.method || '').toUpperCase() === 'PUT' &&
+          (config.url || '').includes('/staff/stalls/7/menu-items/81')
+        ) {
+          interceptedFirstPut = true
+          return makeAdapterResponse(config, 409, {
+            code: 0,
+            msg: '配额不得低于当前已占用份数',
+            data: { reason: 'STATE_CHANGED', currentState: 'occupied=45' },
+          })
+        }
+        return baseAdapter(config)
+      }
+
+      const updateSpy = vi.spyOn(adminApi, 'updateMenuItem')
+      const listMenuSpy = vi.spyOn(adminApi, 'listMenuItems')
+
+      try {
+        // 3. 修改一个字段并通过真实点击「保存更改」触发 handleUpdate()
+        vm.editForm.quota = 30
+        await findDialogButton('保存更改').trigger('click')
+        await flushPromises()
+
+        // 4. 首次 PUT 确实发出并通过真实 HTTP 拦截器解包为 409 STATE_CHANGED
+        expect(interceptedFirstPut).toBe(true)
+        expect(updateSpy).toHaveBeenCalledTimes(1)
+        expect(updateSpy).toHaveBeenLastCalledWith('7', '81', {
+          unitPriceFen: original.unitPriceFen,
+          quota: 30,
+          onSale: original.onSale,
+          version: original.version,
+        })
+        await expect(updateSpy.mock.results[0].value).rejects.toMatchObject({
+          httpStatus: 409,
+          reason: 'STATE_CHANGED',
+          currentState: 'occupied=45',
+        })
+
+        // 5. 检查错误处理：旧编辑会话失效、保存按钮禁用、提示状态冲突、不展示成功文案
+        expect(vm.editSessionStale).toBe(true)
+        expect(vm.editingItem?.version).toBe(original.version)
+        expect(findDialogButton('保存更改').attributes('disabled')).toBeDefined()
+        expect(wrapper.text()).toContain('409 STATE_CHANGED')
+        expect(wrapper.text()).toContain('配额不得低于当前已占用份数')
+        expect(wrapper.text()).toContain('当前编辑会话已失效')
+        expect(wrapper.text()).toContain('重新打开编辑')
+        expect(wrapper.text()).not.toContain('已更新「')
+
+        // 6. 检查菜单刷新行为：已刷新至最新服务端列表
+        expect(listMenuSpy).toHaveBeenCalled()
+        const refreshedRow = vm.menuItems.find((m) => m.id === '81')!
+        expect(refreshedRow.unitPriceFen).toBe(1450)
+        expect(refreshedRow.quota).toBe(50)
+        expect(refreshedRow.onSale).toBe(false)
+        expect(refreshedRow.version).toBe(original.version + 1)
+
+        // 7. 再次点击保存，且直接调用 handleUpdate()，均不得产生第二次 PUT
+        await findDialogButton('保存更改').trigger('click')
+        await vm.handleUpdate()
+        await flushPromises()
+        expect(updateSpy).toHaveBeenCalledTimes(1)
+
+        // 8. 关闭旧窗口并从刷新后的列表重新打开编辑，确认售价/配额/启售状态/version 均为服务端最新值
+        await findDialogButton('关闭并重新选择').trigger('click')
+        await flushPromises()
+        expect(vm.editDialog).toBe(false)
+
+        await findEditButtonForItem81().trigger('click')
+        await flushPromises()
+        expect(vm.editDialog).toBe(true)
+        expect(vm.editSessionStale).toBe(false)
+        expect(vm.editForm.priceYuan).toBe(14.5)
+        expect(vm.editForm.quota).toBe(50)
+        expect(vm.editForm.onSale).toBe(false)
+        expect(vm.editingItem?.version).toBe(original.version + 1)
+        expect(findDialogButton('保存更改').attributes('disabled')).toBeUndefined()
+
+        // 9. 重新打开后仅修改售价一个字段，配额与启售状态保留最新服务端值
+        vm.editForm.priceYuan = 15
+        await findDialogButton('保存更改').trigger('click')
+        await flushPromises()
+
+        expect(updateSpy).toHaveBeenCalledTimes(2)
+        expect(updateSpy).toHaveBeenLastCalledWith('7', '81', {
+          unitPriceFen: 1500,
+          quota: 50,
+          onSale: false,
+          version: original.version + 1,
+        })
+
+        const finalItem = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+        expect(finalItem.unitPriceFen).toBe(1500)
+        expect(finalItem.quota).toBe(50)
+        expect(finalItem.onSale).toBe(false)
+        expect(finalItem.version).toBe(original.version + 2)
+      } finally {
+        http.defaults.adapter = baseAdapter
+        wrapper.unmount()
+      }
+    })
+
+    it('[MIN-02] keeps stale edit session unsubmittable and reports refresh failure when reload fails after 409 STATE_CHANGED', async () => {
+      await authApi.login('staff01', '123456')
+
+      const pinia = createPinia()
+      const router = createAppRouter({ history: createMemoryHistory(), pinia })
+      await router.push('/admin/daily-menu')
+      await router.isReady()
+      const wrapper = mount(AdminDailyMenuView, { global: { plugins: [pinia, router] } })
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        editingItem: { id: string; version: number } | null
+        editSessionStale: boolean
+        editForm: { priceYuan: number; quota: number; onSale: boolean }
+        handleUpdate: () => Promise<void>
+      }
+
+      const original = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '81')!
+      const row = wrapper.findAll('tbody tr').find((tr) => tr.text().includes('原味蛋炒饭'))!
+      await row.findAll('button').find((b) => b.text().includes('调价/调额'))!.trigger('click')
+      await flushPromises()
+
+      const baseAdapter = http.defaults.adapter as AxiosAdapter
+      let interceptedFirstPut = false
+      http.defaults.adapter = async (config) => {
+        if (
+          !interceptedFirstPut &&
+          (config.method || '').toUpperCase() === 'PUT' &&
+          (config.url || '').includes('/staff/stalls/7/menu-items/81')
+        ) {
+          interceptedFirstPut = true
+          return makeAdapterResponse(config, 409, {
+            code: 0,
+            msg: '配额不得低于当前已占用份数',
+            data: { reason: 'STATE_CHANGED', currentState: 'occupied=45' },
+          })
+        }
+        return baseAdapter(config)
+      }
+
+      const updateSpy = vi.spyOn(adminApi, 'updateMenuItem')
+      vi.spyOn(adminApi, 'listMenuItems').mockRejectedValueOnce(new Error('模拟刷新超时'))
+
+      try {
+        vm.editForm.quota = 30
+        const saveBtn = wrapper.findAll('.el-dialog button').find((b) => b.text().includes('保存更改'))!
+        await saveBtn.trigger('click')
+        await flushPromises()
+
+        expect(interceptedFirstPut).toBe(true)
+        expect(updateSpy).toHaveBeenCalledTimes(1)
+        await expect(updateSpy.mock.results[0].value).rejects.toMatchObject({
+          httpStatus: 409,
+          reason: 'STATE_CHANGED',
+        })
+        expect(vm.editSessionStale).toBe(true)
+        expect(vm.editingItem?.version).toBe(original.version)
+        expect(saveBtn.attributes('disabled')).toBeDefined()
+        expect(wrapper.text()).toContain('409 STATE_CHANGED')
+        expect(wrapper.text()).toContain('刷新最新菜单失败')
+        expect(wrapper.text()).toContain('模拟刷新超时')
+
+        // 刷新失败后仍不能通过再次点击保存或直接调用 handleUpdate() 发出第二次 PUT
+        await saveBtn.trigger('click')
+        await vm.handleUpdate()
+        await flushPromises()
+        expect(updateSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        http.defaults.adapter = baseAdapter
+        wrapper.unmount()
+      }
+    })
   })
 })

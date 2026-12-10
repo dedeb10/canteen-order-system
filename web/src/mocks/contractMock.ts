@@ -226,6 +226,17 @@ function isNonNegativeInt(val: unknown): val is number {
   return typeof val === 'number' && Number.isInteger(val) && val >= 0
 }
 
+/** 校验请求体中的 ID 列表为严格字符串数组（拒绝非数组、数字、null、对象、混合类型与稀疏空位） */
+function isStringArray(val: unknown): val is string[] {
+  if (!Array.isArray(val)) return false
+  for (let i = 0; i < val.length; i += 1) {
+    if (!(i in val) || typeof val[i] !== 'string') {
+      return false
+    }
+  }
+  return true
+}
+
 function parsePagination(
   params: Record<string, string>,
 ): { ok: true; page: number; pageSize: number } | { ok: false; message: string } {
@@ -353,6 +364,7 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
   adapter: AxiosAdapter
   reset: () => void
   invalidateSessionForAccount: (accountId: string) => void
+  getSessionRevision: (accountId: string) => number
 } {
   const enforceAuth = options?.enforceAuth ?? true
   let state = createInitialState()
@@ -1862,11 +1874,16 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         loginName?: string
         role?: Role
         initialPassword?: string
-        stallIds?: string[]
+        stallIds?: unknown
       }>(config.data)
       const loginName = (body.loginName || '').trim()
       const role = body.role
-      const stallIds = Array.isArray(body.stallIds) ? body.stallIds : []
+      if (body.stallIds !== undefined && !isStringArray(body.stallIds)) {
+        return buildErrorRejection(config, 400, 'stallIds 必须为字符串数组', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const stallIds = body.stallIds ?? []
       if (!loginName || !body.initialPassword || !role) {
         return buildErrorRejection(config, 400, '登录名、初始密码与角色均为必填项', {
           reason: 'INVALID_INPUT',
@@ -1903,7 +1920,7 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       const body = parseJsonBody<{
         role?: Role
         enabled?: boolean
-        stallIds?: string[]
+        stallIds?: unknown
         version?: unknown
       }>(config.data)
       if (!isNonNegativeInt(body.version)) {
@@ -1914,9 +1931,9 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       if (
         (body.role !== 'STUDENT' && body.role !== 'STAFF' && body.role !== 'ADMIN') ||
         typeof body.enabled !== 'boolean' ||
-        !Array.isArray(body.stallIds)
+        !isStringArray(body.stallIds)
       ) {
-        return buildErrorRejection(config, 400, 'role、enabled 与 stallIds 均为必填且类型须合法', {
+        return buildErrorRejection(config, 400, 'role、enabled 与 stallIds（字符串数组）均为必填且类型须合法', {
           reason: 'INVALID_INPUT',
         })
       }
@@ -1973,5 +1990,6 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         state.currentToken = null
       }
     },
+    getSessionRevision: (accountId: string) => state.sessionRevisions[accountId] ?? 0,
   }
 }

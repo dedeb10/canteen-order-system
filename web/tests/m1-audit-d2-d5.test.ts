@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App.vue'
 import { adminApi, authApi, createApiBundle, http, resetMockState } from '@/api/client'
 import { ApiError, createHttpClient, getCsrfTokenCache, setCsrfToken } from '@/api/http'
+import { createContractMockAdapter } from '@/mocks/contractMock'
 import { createAppRouter } from '@/router'
 import { useKitchenStore } from '@/stores/kitchen'
 import { useSessionStore } from '@/stores/session'
@@ -640,6 +641,84 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
       expect(finalC.version).toBe(0)
 
       wrapper.unmount()
+    })
+
+    it('[MIN-01] rejects non-array, number, null, object or mixed stallIds with 400 INVALID_INPUT without mutating version, fields, stalls or session_revision, and accepts valid string arrays', async () => {
+      const mock = createContractMockAdapter({ enforceAuth: true })
+      const client = createHttpClient({ adapter: mock.adapter })
+      const api = createApiBundle(client, client)
+
+      await api.authApi.login('admin01', '123456')
+
+      // 目标账号 staff01：初始 version=0, role=STAFF, enabled=true, stallIds=['7', '8'], session_revision=0
+      const targetBefore = (await api.adminApi.listAllAccounts()).find((a) => a.loginName === 'staff01')!
+      expect(targetBefore.version).toBe(0)
+      expect(targetBefore.role).toBe('STAFF')
+      expect(targetBefore.enabled).toBe(true)
+      expect(targetBefore.stallIds).toEqual(['7', '8'])
+      expect(mock.getSessionRevision(targetBefore.id)).toBe(0)
+
+      // 覆盖 A 非数组、B 数字与混合类型、C null、D 对象；同时携带 enabled=false 以验证绝不会误触发 session_revision 递增或字段修改
+      const invalidCases: Array<{ label: string; stallIds: unknown }> = [
+        { label: 'non-array string', stallIds: '7' },
+        { label: 'non-array number', stallIds: 123 },
+        { label: 'non-array null', stallIds: null },
+        { label: 'non-array object', stallIds: { id: '7' } },
+        { label: 'number element', stallIds: [123] },
+        { label: 'mixed string and number', stallIds: ['7', 123] },
+        { label: 'null element', stallIds: ['7', null] },
+        { label: 'object element', stallIds: ['7', { id: '8' }] },
+      ]
+
+      for (const tc of invalidCases) {
+        await expect(
+          client.put(`/admin/accounts/${targetBefore.id}`, {
+            role: 'STAFF',
+            enabled: false,
+            stallIds: tc.stallIds,
+            version: targetBefore.version,
+          }),
+          `expected 400 INVALID_INPUT for ${tc.label}`,
+        ).rejects.toMatchObject({
+          httpStatus: 400,
+          reason: 'INVALID_INPUT',
+        })
+
+        // 断言原子性（F/G/H）：version、role、enabled、stallIds、session_revision 均未发生任何变化
+        const snapshot = (await api.adminApi.listAllAccounts()).find((a) => a.id === targetBefore.id)!
+        expect(snapshot.version).toBe(0)
+        expect(snapshot.role).toBe('STAFF')
+        expect(snapshot.enabled).toBe(true)
+        expect(snapshot.stallIds).toEqual(['7', '8'])
+        expect(mock.getSessionRevision(targetBefore.id)).toBe(0)
+      }
+
+      // 同时验证对当前已登录 admin01 发送含非法 stallIds 且 enabled=false 的 PUT 时，不会触发会话失效或推进 session_revision
+      const adminBefore = (await api.adminApi.listAllAccounts()).find((a) => a.loginName === 'admin01')!
+      const adminRevBefore = mock.getSessionRevision(adminBefore.id)
+      await expect(
+        client.put(`/admin/accounts/${adminBefore.id}`, {
+          role: 'STAFF',
+          enabled: false,
+          stallIds: [123],
+          version: adminBefore.version,
+        }),
+      ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
+      expect(mock.getSessionRevision(adminBefore.id)).toBe(adminRevBefore)
+      expect((await api.authApi.me()).loginName).toBe('admin01')
+
+      // E. 合法字符串数组正常更新，version 递增 0 -> 1，授权关系正确生效
+      const updated = await api.adminApi.updateAccount(targetBefore.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8', '9'],
+        version: 0,
+      })
+      expect(updated.version).toBe(1)
+      expect(updated.role).toBe('STAFF')
+      expect(updated.enabled).toBe(true)
+      expect(updated.stallIds).toEqual(['7', '8', '9'])
+      expect(mock.getSessionRevision(targetBefore.id)).toBe(0)
     })
   })
 

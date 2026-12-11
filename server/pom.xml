@@ -14,6 +14,8 @@
     <version>0.1.0</version>
     <properties>
         <java.version>21</java.version>
+        <m1.release.contract.commit>6fc60af29a4b1d5edb069eb3e502f843b3df3a3b</m1.release.contract.commit>
+        <m1.release.contract.sha256>15f1e0e571b3f60e226d06373187bd17f95d4b29910505bc73d84ec466588536</m1.release.contract.sha256>
     </properties>
     <dependencies>
         <dependency>
@@ -23,6 +25,10 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.session</groupId>
+            <artifactId>spring-session-jdbc</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -75,6 +81,73 @@
             </resource>
         </resources>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>package-m1-release-contract</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target xmlns:if="ant:if">
+                                <exec executable="git" dir="${project.basedir}/.." failonerror="true">
+                                    <arg value="cat-file"/>
+                                    <arg value="--batch-check=%(objectname) %(objecttype)"/>
+                                    <redirector inputstring="${m1.release.contract.commit}"
+                                                outputproperty="m1.contract.localObject"/>
+                                </exec>
+                                <condition property="m1.contract.missing">
+                                    <not>
+                                        <equals arg1="${m1.contract.localObject}"
+                                                arg2="${m1.release.contract.commit} commit" trim="true"/>
+                                    </not>
+                                </condition>
+                                <echo if:set="m1.contract.missing" level="info"
+                                      message="Fetching pinned M1 release contract ${m1.release.contract.commit} from origin"/>
+                                <exec if:set="m1.contract.missing" executable="git"
+                                      dir="${project.basedir}/.." failonerror="true">
+                                    <env key="GIT_TERMINAL_PROMPT" value="0"/>
+                                    <arg value="fetch"/>
+                                    <arg value="--no-tags"/>
+                                    <arg value="--no-recurse-submodules"/>
+                                    <arg value="--no-write-fetch-head"/>
+                                    <arg value="origin"/>
+                                    <arg value="${m1.release.contract.commit}"/>
+                                </exec>
+                                <exec executable="git" dir="${project.basedir}/.." failonerror="true"
+                                      outputproperty="m1.contract.actualCommit">
+                                    <arg value="rev-parse"/>
+                                    <arg value="--verify"/>
+                                    <arg value="${m1.release.contract.commit}^{commit}"/>
+                                </exec>
+                                <fail message="M1 release contract commit does not match the pinned commit">
+                                    <condition>
+                                        <not><equals arg1="${m1.contract.actualCommit}" arg2="${m1.release.contract.commit}" trim="true"/></not>
+                                    </condition>
+                                </fail>
+                                <exec executable="git" dir="${project.basedir}/.." failonerror="true" logError="true">
+                                    <arg value="cat-file"/>
+                                    <arg value="blob"/>
+                                    <arg value="${m1.release.contract.commit}:docs/api/openapi-m1-release.json"/>
+                                    <redirector binaryOutput="true"
+                                                output="${project.build.directory}/openapi-m1-release.json"/>
+                                </exec>
+                                <checksum file="${project.build.directory}/openapi-m1-release.json" algorithm="SHA-256"
+                                          property="m1.contract.actualSha256"/>
+                                <fail message="M1 release contract SHA-256 does not match the pinned digest">
+                                    <condition>
+                                        <not><equals arg1="${m1.contract.actualSha256}" arg2="${m1.release.contract.sha256}"/></not>
+                                    </condition>
+                                </fail>
+                                <copy file="${project.build.directory}/openapi-m1-release.json"
+                                      todir="${project.build.outputDirectory}/static/openapi" overwrite="true"/>
+                                <echo level="info" message="Verified M1 release contract ${m1.release.contract.commit}, SHA-256 ${m1.contract.actualSha256}"/>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>

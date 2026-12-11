@@ -433,6 +433,40 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
     return roleCheck
   }
 
+  /**
+   * 复用的账号档口授权校验（POST /admin/accounts 与 PUT /admin/accounts/{id} 共用），
+   * 严格对齐后端 AccountDTO + AccountService.checkedStalls() / replaceStalls()：
+   * - stallIds 必须显式存在且为严格字符串数组
+   * - STUDENT / ADMIN 角色的 stallIds 必须为空数组
+   * - STAFF 角色不允许重复档口 ID，且每个档口 ID 均须存在于当前 Mock 档口列表 state.stalls
+   */
+  function validateAccountStallIds(
+    body: { stallIds?: unknown },
+    role: Role,
+  ): { ok: true; stallIds: string[] } | { ok: false; message: string } {
+    if (!Object.prototype.hasOwnProperty.call(body, 'stallIds') || !isStringArray(body.stallIds)) {
+      return { ok: false, message: 'stallIds 为必填字符串数组，元素必须均为字符串' }
+    }
+    const stallIds = body.stallIds
+    if ((role === 'STUDENT' || role === 'ADMIN') && stallIds.length > 0) {
+      return { ok: false, message: '学生或平台管理员账号 stallIds 须为空数组' }
+    }
+    if (role === 'STAFF') {
+      const seen = new Set<string>()
+      const existingStallIds = new Set(state.stalls.map((s) => s.id))
+      for (const sid of stallIds) {
+        if (seen.has(sid)) {
+          return { ok: false, message: '授权档口不能重复' }
+        }
+        if (!existingStallIds.has(sid)) {
+          return { ok: false, message: `授权档口不存在：${sid}` }
+        }
+        seen.add(sid)
+      }
+    }
+    return { ok: true, stallIds: [...stallIds] }
+  }
+
   const adapter: AxiosAdapter = async (config) => {
     const method = (config.method || 'GET').toUpperCase()
     const path = normalizePath(config.url, config.baseURL)
@@ -1888,35 +1922,12 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
           reason: 'INVALID_INPUT',
         })
       }
-      // 对齐 openapi-m1-release.json 与后端 AccountDTO.Create / AccountService.create()：
-      // stallIds 为必填字符串数组，不得省略自动补成 []；每个档口 ID 不得重复且须存在于当前 Mock 档口列表
-      if (!Object.prototype.hasOwnProperty.call(body, 'stallIds') || !isStringArray(body.stallIds)) {
-        return buildErrorRejection(config, 400, 'stallIds 为必填字符串数组，元素必须均为字符串', {
+      // 复用账号档口授权校验（严格对齐后端 AccountDTO.Create + AccountService.create()）
+      const stallCheck = validateAccountStallIds(body, role)
+      if (!stallCheck.ok) {
+        return buildErrorRejection(config, 400, stallCheck.message, {
           reason: 'INVALID_INPUT',
         })
-      }
-      const stallIds = body.stallIds
-      if ((role === 'STUDENT' || role === 'ADMIN') && stallIds.length > 0) {
-        return buildErrorRejection(config, 400, '学生或平台管理员账号 stallIds 须为空数组', {
-          reason: 'INVALID_INPUT',
-        })
-      }
-      if (role === 'STAFF') {
-        const seen = new Set<string>()
-        const existingStallIds = new Set(state.stalls.map((s) => s.id))
-        for (const sid of stallIds) {
-          if (seen.has(sid)) {
-            return buildErrorRejection(config, 400, '授权档口不能重复', {
-              reason: 'INVALID_INPUT',
-            })
-          }
-          if (!existingStallIds.has(sid)) {
-            return buildErrorRejection(config, 400, `授权档口不存在：${sid}`, {
-              reason: 'INVALID_INPUT',
-            })
-          }
-          seen.add(sid)
-        }
       }
       if (state.accounts.some((a) => a.loginName === loginName)) {
         return buildErrorRejection(config, 409, `登录名 ${loginName} 已存在`, {
@@ -1927,7 +1938,7 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         id: String(4000 + state.accounts.length),
         loginName,
         role,
-        stallIds: role === 'STAFF' ? [...stallIds] : [],
+        stallIds: role === 'STAFF' ? stallCheck.stallIds : [],
         enabled: true,
         version: 0,
       }
@@ -1955,15 +1966,10 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       if (
         (body.role !== 'STUDENT' && body.role !== 'STAFF' && body.role !== 'ADMIN') ||
         typeof body.enabled !== 'boolean' ||
+        !Object.prototype.hasOwnProperty.call(body, 'stallIds') ||
         !isStringArray(body.stallIds)
       ) {
         return buildErrorRejection(config, 400, 'role、enabled 与 stallIds（字符串数组）均为必填且类型须合法', {
-          reason: 'INVALID_INPUT',
-        })
-      }
-      const stallIds = [...new Set(body.stallIds)]
-      if ((body.role === 'STUDENT' || body.role === 'ADMIN') && stallIds.length > 0) {
-        return buildErrorRejection(config, 400, '学生或平台管理员账号 stallIds 须为空数组', {
           reason: 'INVALID_INPUT',
         })
       }
@@ -1975,6 +1981,14 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
           reason: 'VERSION_CONFLICT',
         })
       }
+      // 复用与 POST 一致的档口授权校验（角色约束、去重禁止与档口存在性），所有校验须在任何状态写入前完成
+      const stallCheck = validateAccountStallIds(body, body.role)
+      if (!stallCheck.ok) {
+        return buildErrorRejection(config, 400, stallCheck.message, {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const stallIds = stallCheck.stallIds
       // 严格对齐后端 AccountService.update()：
       // boolean revoke = !input.enabled() || input.role() != before.role() || !stallIds.containsAll(oldStalls);
       const roleChanged = body.role !== target.role

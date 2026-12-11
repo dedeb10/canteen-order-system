@@ -948,6 +948,138 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
       expect(finalAcc.enabled).toBe(true)
       expect(finalAcc.stallIds).toEqual([])
     })
+
+    it('[R5 Test A] PUT /admin/accounts rejects valid stall ID mixed with nonexistent stall ID with 400 INVALID_INPUT and zero side effects', async () => {
+      const mock = createContractMockAdapter({ enforceAuth: true })
+      const client = createHttpClient({ adapter: mock.adapter })
+      const api = createApiBundle(client, client)
+
+      await api.authApi.login('admin01', '123456')
+
+      // 准备初始版本 v0 的 STAFF 账号（初始仅绑定档口 '7'）
+      const target = await api.adminApi.createAccount({
+        loginName: 'r5_put_ghost_staff',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['7'],
+      })
+      expect(target.version).toBe(0)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+
+      // 通过 Axios Mock API 提交一个真实档口 ID ('7') + 一个不存在档口 ID ('99999')，并附带 enabled=false 验证零副作用
+      await expect(
+        api.adminApi.updateAccount(target.id, {
+          role: 'STAFF',
+          enabled: false,
+          stallIds: ['7', '99999'],
+          version: 0,
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 400,
+        reason: 'INVALID_INPUT',
+      })
+
+      // 断言零副作用：role、enabled、stallIds、version、session_revision 均不变且无部分授权写入
+      const after = (await api.adminApi.listAllAccounts()).find((a) => a.id === target.id)!
+      expect(after.role).toBe('STAFF')
+      expect(after.enabled).toBe(true)
+      expect(after.stallIds).toEqual(['7'])
+      expect(after.version).toBe(0)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+    })
+
+    it('[R5 Test B] PUT /admin/accounts rejects duplicate valid stall IDs with 400 INVALID_INPUT without silent deduplication or side effects', async () => {
+      const mock = createContractMockAdapter({ enforceAuth: true })
+      const client = createHttpClient({ adapter: mock.adapter })
+      const api = createApiBundle(client, client)
+
+      await api.authApi.login('admin01', '123456')
+
+      const target = await api.adminApi.createAccount({
+        loginName: 'r5_put_dup_staff',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['7'],
+      })
+      expect(target.version).toBe(0)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+
+      // 同一有效档口 ID 重复提交两次：必须返回 400 INVALID_INPUT，严禁静默去重返回 200
+      await expect(
+        api.adminApi.updateAccount(target.id, {
+          role: 'STAFF',
+          enabled: false,
+          stallIds: ['7', '7'],
+          version: 0,
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 400,
+        reason: 'INVALID_INPUT',
+      })
+
+      // 再试新档口重复 ['8', '8']，同样拒绝且无副作用
+      await expect(
+        api.adminApi.updateAccount(target.id, {
+          role: 'STAFF',
+          enabled: true,
+          stallIds: ['8', '8'],
+          version: 0,
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 400,
+        reason: 'INVALID_INPUT',
+      })
+
+      const after = (await api.adminApi.listAllAccounts()).find((a) => a.id === target.id)!
+      expect(after.role).toBe('STAFF')
+      expect(after.enabled).toBe(true)
+      expect(after.stallIds).toEqual(['7'])
+      expect(after.version).toBe(0)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+    })
+
+    it('[R5 Test C] PUT /admin/accounts accepts valid distinct stall IDs with 200, increments version, and updates session_revision per backend rules', async () => {
+      const mock = createContractMockAdapter({ enforceAuth: true })
+      const client = createHttpClient({ adapter: mock.adapter })
+      const api = createApiBundle(client, client)
+
+      await api.authApi.login('admin01', '123456')
+
+      const target = await api.adminApi.createAccount({
+        loginName: 'r5_put_valid_staff',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['7'],
+      })
+      expect(target.version).toBe(0)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+
+      // 1. 合法且不重复的纯扩权（['7'] -> ['7', '8']）：返回 200，version 0 -> 1，session_revision 保持 0
+      const expanded = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8'],
+        version: 0,
+      })
+      expect(expanded.role).toBe('STAFF')
+      expect(expanded.enabled).toBe(true)
+      expect(expanded.stallIds).toEqual(['7', '8'])
+      expect(expanded.version).toBe(1)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+
+      // 2. 合法且不重复的替换/缩权（['7', '8'] -> ['8', '9']，移除原档口 '7'）：返回 200，version 1 -> 2，session_revision 递增 0 -> 1
+      const replaced = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['8', '9'],
+        version: 1,
+      })
+      expect(replaced.role).toBe('STAFF')
+      expect(replaced.enabled).toBe(true)
+      expect(replaced.stallIds).toEqual(['8', '9'])
+      expect(replaced.version).toBe(2)
+      expect(mock.getSessionRevision(target.id)).toBe(1)
+    })
   })
 
   // ==================== D5：每日菜单单项启售/停售与 409 VERSION_CONFLICT ====================

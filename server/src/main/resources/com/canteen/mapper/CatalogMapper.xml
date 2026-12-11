@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.canteen.mapper.CatalogMapper">
+    <sql id="menuProjection">
+        SELECT m.id, m.stall_id, m.service_date, v.dish_id, m.variant_id, d.name, v.label AS spec_label,
+               d.category, d.image_url, d.description, m.unit_price_fen, m.quota, m.occupied,
+               CASE WHEN m.on_sale AND v.enabled THEN m.quota - m.occupied ELSE 0 END AS available_qty,
+               m.on_sale, m.version
+        FROM menu_item m
+        JOIN dish_variant v ON v.id = m.variant_id AND v.stall_id = m.stall_id
+        JOIN dish d ON d.id = v.dish_id AND d.stall_id = v.stall_id
+        JOIN stall s ON s.id = m.stall_id
+        JOIN canteen c ON c.id = s.canteen_id
+    </sql>
+
+    <sql id="publicMenuFilter">
+        <if test="publicRead">AND c.enabled AND s.enabled AND v.enabled</if>
+    </sql>
+
+    <select id="menu" resultType="com.canteen.vo.CatalogVO$MenuItem">
+        <include refid="menuProjection"/>
+        WHERE m.stall_id = #{stallId} AND m.service_date = #{serviceDate}
+        <include refid="publicMenuFilter"/>
+        <if test="category != null">AND d.category = #{category}</if>
+        <if test="keyword != null">
+            AND (LOCATE(#{keyword}, d.name) &gt; 0 OR LOCATE(#{keyword}, v.label) &gt; 0)
+        </if>
+        ORDER BY m.id
+    </select>
+
+    <select id="menuItem" resultType="com.canteen.vo.CatalogVO$MenuItem">
+        <include refid="menuProjection"/>
+        WHERE m.id = #{id}
+        <include refid="publicMenuFilter"/>
+    </select>
+</mapper>

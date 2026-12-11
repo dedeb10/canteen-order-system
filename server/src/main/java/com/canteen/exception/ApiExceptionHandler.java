@@ -2,6 +2,7 @@ package com.canteen.exception;
 
 import com.canteen.common.Result;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.ServletRequestBindingException;
@@ -14,6 +15,11 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 // 渠道回调有独立的失败协议，只有普通 API 使用 Result。
 @RestControllerAdvice(basePackages = "com.canteen.controller.api")
 public class ApiExceptionHandler {
+    @ExceptionHandler(ApiException.class)
+    public ResponseEntity<Result<Result.ErrorData>> businessError(ApiException ex) {
+        return ResponseEntity.status(ex.status()).body(Result.error(ex.getMessage(), ex.reason()));
+    }
+
     @ResponseStatus(HttpStatus.BAD_REQUEST)
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
             ServletRequestBindingException.class, MethodArgumentTypeMismatchException.class})

@@ -720,6 +720,132 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
       expect(updated.stallIds).toEqual(['7', '8', '9'])
       expect(mock.getSessionRevision(targetBefore.id)).toBe(0)
     })
+
+    it('[R4-02] validates stallIds presence, element types, duplicates and stall existence on POST /admin/accounts with zero side effects, and allows explicit valid stalls or [] per backend rules', async () => {
+      const mock = createContractMockAdapter({ enforceAuth: true })
+      const client = createHttpClient({ adapter: mock.adapter })
+      const api = createApiBundle(client, client)
+
+      await api.authApi.login('admin01', '123456')
+
+      const beforeAccounts = await api.adminApi.listAllAccounts()
+      const beforeRevisions = new Map(
+        beforeAccounts.map((acc) => [acc.id, mock.getSessionRevision(acc.id)]),
+      )
+
+      // 覆盖 A 缺少 stallIds、B 非数组、C 含数字/null/对象、D 含不存在档口 ID（含混合合法+非法 ID 以验无部分授权）、以及重复/非 STAFF 非空
+      const invalidCreatePayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+        {
+          label: 'A: missing stallIds for STAFF',
+          payload: { loginName: 'r4_missing_staff', role: 'STAFF', initialPassword: 'password123' },
+        },
+        {
+          label: 'A: missing stallIds for STUDENT (must not default to [])',
+          payload: { loginName: 'r4_missing_stu', role: 'STUDENT', initialPassword: 'password123' },
+        },
+        {
+          label: 'B: non-array string stallIds',
+          payload: { loginName: 'r4_str', role: 'STAFF', initialPassword: 'password123', stallIds: '7' },
+        },
+        {
+          label: 'B: non-array null stallIds',
+          payload: { loginName: 'r4_null_field', role: 'STAFF', initialPassword: 'password123', stallIds: null },
+        },
+        {
+          label: 'B: non-array object stallIds',
+          payload: { loginName: 'r4_obj_field', role: 'STAFF', initialPassword: 'password123', stallIds: { id: '7' } },
+        },
+        {
+          label: 'C: stallIds containing number',
+          payload: { loginName: 'r4_num_el', role: 'STAFF', initialPassword: 'password123', stallIds: ['7', 8] },
+        },
+        {
+          label: 'C: stallIds containing null',
+          payload: { loginName: 'r4_null_el', role: 'STAFF', initialPassword: 'password123', stallIds: ['7', null] },
+        },
+        {
+          label: 'C: stallIds containing object',
+          payload: { loginName: 'r4_obj_el', role: 'STAFF', initialPassword: 'password123', stallIds: ['7', { id: '8' }] },
+        },
+        {
+          label: 'D: nonexistent stall string ID',
+          payload: { loginName: 'r4_ghost_single', role: 'STAFF', initialPassword: 'password123', stallIds: ['99999'] },
+        },
+        {
+          label: 'D: valid stall mixed with nonexistent stall string ID (no partial grant)',
+          payload: { loginName: 'r4_ghost_mixed', role: 'STAFF', initialPassword: 'password123', stallIds: ['7', '99999'] },
+        },
+        {
+          label: 'duplicate stall IDs',
+          payload: { loginName: 'r4_dup_stall', role: 'STAFF', initialPassword: 'password123', stallIds: ['7', '7'] },
+        },
+        {
+          label: 'non-empty stallIds for STUDENT',
+          payload: { loginName: 'r4_stu_stalls', role: 'STUDENT', initialPassword: 'password123', stallIds: ['7'] },
+        },
+      ]
+
+      for (const tc of invalidCreatePayloads) {
+        await expect(
+          client.post('/admin/accounts', tc.payload),
+          `expected 400 INVALID_INPUT for ${tc.label}`,
+        ).rejects.toMatchObject({
+          httpStatus: 400,
+          reason: 'INVALID_INPUT',
+        })
+
+        // 断言零副作用：不新增账号、不改变现有账号及 version、不修改 session_revision、无部分档口授权
+        const afterAccounts = await api.adminApi.listAllAccounts()
+        expect(afterAccounts).toEqual(beforeAccounts)
+        for (const acc of beforeAccounts) {
+          expect(mock.getSessionRevision(acc.id)).toBe(beforeRevisions.get(acc.id))
+        }
+      }
+
+      // E. 合法档口字符串 ID 正常创建（初始 version=0、session_revision=0）
+      const createdStaffWithStalls = await api.adminApi.createAccount({
+        loginName: 'r4_valid_staff',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: ['7', '8'],
+      })
+      expect(createdStaffWithStalls.role).toBe('STAFF')
+      expect(createdStaffWithStalls.stallIds).toEqual(['7', '8'])
+      expect(createdStaffWithStalls.enabled).toBe(true)
+      expect(createdStaffWithStalls.version).toBe(0)
+      expect(mock.getSessionRevision(createdStaffWithStalls.id)).toBe(0)
+
+      // F. 显式传入合法空数组 []（对照 AccountDTO.Create + AccountService.create()：STUDENT/ADMIN 必须为 []，STAFF 亦允许显式 []）
+      const createdStudent = await api.adminApi.createAccount({
+        loginName: 'r4_valid_student',
+        role: 'STUDENT',
+        initialPassword: 'password123',
+        stallIds: [],
+      })
+      expect(createdStudent.role).toBe('STUDENT')
+      expect(createdStudent.stallIds).toEqual([])
+      expect(createdStudent.version).toBe(0)
+
+      const createdAdmin = await api.adminApi.createAccount({
+        loginName: 'r4_valid_admin',
+        role: 'ADMIN',
+        initialPassword: 'password123',
+        stallIds: [],
+      })
+      expect(createdAdmin.role).toBe('ADMIN')
+      expect(createdAdmin.stallIds).toEqual([])
+      expect(createdAdmin.version).toBe(0)
+
+      const createdUnboundStaff = await api.adminApi.createAccount({
+        loginName: 'r4_valid_staff_empty',
+        role: 'STAFF',
+        initialPassword: 'password123',
+        stallIds: [],
+      })
+      expect(createdUnboundStaff.role).toBe('STAFF')
+      expect(createdUnboundStaff.stallIds).toEqual([])
+      expect(createdUnboundStaff.version).toBe(0)
+    })
   })
 
   // ==================== D5：每日菜单单项启售/停售与 409 VERSION_CONFLICT ====================

@@ -1876,23 +1876,47 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         initialPassword?: string
         stallIds?: unknown
       }>(config.data)
-      const loginName = (body.loginName || '').trim()
+      const loginName = typeof body.loginName === 'string' ? body.loginName.trim() : ''
       const role = body.role
-      if (body.stallIds !== undefined && !isStringArray(body.stallIds)) {
-        return buildErrorRejection(config, 400, 'stallIds 必须为字符串数组', {
+      if (
+        !loginName ||
+        typeof body.initialPassword !== 'string' ||
+        !body.initialPassword ||
+        (role !== 'STUDENT' && role !== 'STAFF' && role !== 'ADMIN')
+      ) {
+        return buildErrorRejection(config, 400, '登录名、初始密码与合法角色均为必填项', {
           reason: 'INVALID_INPUT',
         })
       }
-      const stallIds = body.stallIds ?? []
-      if (!loginName || !body.initialPassword || !role) {
-        return buildErrorRejection(config, 400, '登录名、初始密码与角色均为必填项', {
+      // 对齐 openapi-m1-release.json 与后端 AccountDTO.Create / AccountService.create()：
+      // stallIds 为必填字符串数组，不得省略自动补成 []；每个档口 ID 不得重复且须存在于当前 Mock 档口列表
+      if (!Object.prototype.hasOwnProperty.call(body, 'stallIds') || !isStringArray(body.stallIds)) {
+        return buildErrorRejection(config, 400, 'stallIds 为必填字符串数组，元素必须均为字符串', {
           reason: 'INVALID_INPUT',
         })
       }
+      const stallIds = body.stallIds
       if ((role === 'STUDENT' || role === 'ADMIN') && stallIds.length > 0) {
         return buildErrorRejection(config, 400, '学生或平台管理员账号 stallIds 须为空数组', {
           reason: 'INVALID_INPUT',
         })
+      }
+      if (role === 'STAFF') {
+        const seen = new Set<string>()
+        const existingStallIds = new Set(state.stalls.map((s) => s.id))
+        for (const sid of stallIds) {
+          if (seen.has(sid)) {
+            return buildErrorRejection(config, 400, '授权档口不能重复', {
+              reason: 'INVALID_INPUT',
+            })
+          }
+          if (!existingStallIds.has(sid)) {
+            return buildErrorRejection(config, 400, `授权档口不存在：${sid}`, {
+              reason: 'INVALID_INPUT',
+            })
+          }
+          seen.add(sid)
+        }
       }
       if (state.accounts.some((a) => a.loginName === loginName)) {
         return buildErrorRejection(config, 409, `登录名 ${loginName} 已存在`, {
@@ -1903,7 +1927,7 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         id: String(4000 + state.accounts.length),
         loginName,
         role,
-        stallIds: role === 'STAFF' ? [...new Set(stallIds)] : [],
+        stallIds: role === 'STAFF' ? [...stallIds] : [],
         enabled: true,
         version: 0,
       }

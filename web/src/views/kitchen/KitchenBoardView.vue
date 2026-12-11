@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { isMockEnabled, kitchenApi } from '@/api/client'
+import { isFutureMockEnabled, kitchenApi } from '@/api/client'
 import { ApiError } from '@/api/http'
 import { useKitchenStore } from '@/stores/kitchen'
+import { useSessionStore } from '@/stores/session'
 import type { Batch, Board, KitchenCard, PickupMatch } from '@/types/api'
 import {
   BATCH_STATE_LABELS,
@@ -15,8 +16,10 @@ import {
 } from '@/utils/format'
 
 const kitchen = useKitchenStore()
+const session = useSessionStore()
 
 const board = ref<Board | null>(null)
+const showDemoOrders = ref(true)
 const actionNotice = ref<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null)
 const busyKey = ref('')
 
@@ -39,6 +42,22 @@ let requestSeq = 0
 
 const activeBatches = computed(() => board.value?.batches ?? [])
 
+const displayedBoard = computed<Board | null>(() => {
+  if (!board.value) return null
+  if (isFutureMockEnabled && !showDemoOrders.value) {
+    return {
+      ...board.value,
+      counts: { pending: 0, preparing: 0, ready: 0 },
+      pending: [],
+      preparing: [],
+      ready: [],
+      batches: [],
+      dishSummary: [],
+    }
+  }
+  return board.value
+})
+
 function findStartableBatchForCard(card: KitchenCard): Batch | undefined {
   if (!board.value) return undefined
   const related = board.value.batches.filter(
@@ -58,6 +77,11 @@ function setNotice(type: 'ok' | 'warn' | 'err', text: string) {
 }
 
 async function loadBoard() {
+  if (!kitchen.stallId) {
+    board.value = null
+    kitchen.counts = { pending: 0, preparing: 0, ready: 0 }
+    return
+  }
   const seq = ++requestSeq
   activeAbort?.abort()
   activeAbort = new AbortController()
@@ -70,7 +94,10 @@ async function loadBoard() {
     )
     if (seq !== requestSeq) return
     board.value = snapshot
-    kitchen.counts = { ...snapshot.counts }
+    kitchen.counts =
+      isFutureMockEnabled && !showDemoOrders.value
+        ? { pending: 0, preparing: 0, ready: 0 }
+        : { ...snapshot.counts }
     kitchen.serverTime = snapshot.serverTime
     kitchen.networkError = ''
   } catch (err) {
@@ -79,7 +106,17 @@ async function loadBoard() {
   }
 }
 
+function toggleDemoMode() {
+  showDemoOrders.value = !showDemoOrders.value
+  if (board.value) {
+    kitchen.counts = showDemoOrders.value
+      ? { ...board.value.counts }
+      : { pending: 0, preparing: 0, ready: 0 }
+  }
+}
+
 function scheduleNextPoll() {
+  if (isFutureMockEnabled) return
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer)
   }
@@ -154,7 +191,7 @@ async function handleMarkReady(card: KitchenCard) {
 function openVerifyForCard(card: KitchenCard) {
   lookupResult.value = null
   pickupError.value = ''
-  pickupCodeInput.value = isMockEnabled ? MOCK_DEMO_CODES[card.id] ?? card.orderNo.slice(-4) : ''
+  pickupCodeInput.value = isFutureMockEnabled ? MOCK_DEMO_CODES[card.id] ?? card.orderNo.slice(-4) : ''
   kitchen.openPickupModal(card.orderNo)
 }
 
@@ -220,8 +257,14 @@ watch(
 )
 
 onMounted(async () => {
-  await loadBoard()
-  scheduleNextPoll()
+  await session.ensureInitialized()
+  if (kitchen.authorizedStalls.length === 0 && session.account) {
+    await kitchen.syncAuthorizedStalls(session.account)
+  }
+  if (kitchen.stallId) {
+    await loadBoard()
+    scheduleNextPoll()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -234,6 +277,36 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="kds-page">
+    <!-- M1 阶段诚实标识：认证与档口隔离已生效，实单履约将于 M4 接入 -->
+    <div v-if="isFutureMockEnabled" class="m1-demo-banner" role="note">
+      <div class="demo-banner-copy">
+        <span class="demo-tag">M1 演示数据</span>
+        <span>
+          当前员工身份认证与授权档口隔离已生效；下方看板展示的为 M4 后厨履约演示样例（非真实后端订单）。
+        </span>
+      </div>
+      <div class="demo-banner-actions">
+        <button type="button" class="demo-toggle-btn" @click="toggleDemoMode">
+          {{ showDemoOrders ? '切换空态预览' : '显示 M4 演示样例' }}
+        </button>
+        <button type="button" class="demo-toggle-btn" :disabled="!kitchen.stallId" @click="loadBoard">
+          刷新演示态
+        </button>
+      </div>
+    </div>
+
+    <!-- 无授权档口空态 -->
+    <section v-if="kitchen.loadingStalls" class="kds-empty-panel">
+      正在校验当前员工的授权档口权限...
+    </section>
+    <section v-else-if="kitchen.authorizedStalls.length === 0" class="kds-empty-panel">
+      <h2>当前账号暂无已绑定的授权档口</h2>
+      <p>
+        请使用具备档口权限的 <code>STAFF</code> 或 <code>ADMIN</code> 账号登录，或联系管理员在「档口管理 / 账号权限」中关联档口。
+      </p>
+    </section>
+
+    <template v-else>
     <!-- 状态反馈与异常通知栏 -->
     <div v-if="kitchen.networkError || actionNotice" class="kds-alert-strip">
       <div v-if="kitchen.networkError" class="alert-pill err">
@@ -246,7 +319,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 主视图：三列高对比度 Kanban 看板 -->
-    <template v-if="board && kitchen.viewMode === 'kanban'">
+    <template v-if="displayedBoard && kitchen.viewMode === 'kanban'">
       <div class="kds-kanban-grid">
         <!-- 第 1 列：待备餐 Received -->
         <section class="kds-column col-received">
@@ -258,15 +331,15 @@ onBeforeUnmount(() => {
                 <span class="col-en">RECEIVED · 待开工</span>
               </div>
             </div>
-            <span class="col-count amber tabular-nums">{{ board.counts.pending }}</span>
+            <span class="col-count amber tabular-nums">{{ displayedBoard.counts.pending }}</span>
           </header>
 
           <div class="col-body">
-            <div v-if="board.pending.length === 0" class="col-empty">
-              暂无待备餐订单
+            <div v-if="displayedBoard.pending.length === 0" class="col-empty">
+              {{ showDemoOrders ? '暂无待备餐订单' : 'M1 阶段暂未接入真实订单（M4 接入实单履约）' }}
             </div>
 
-            <article v-for="card in board.pending" :key="card.id" class="ticket-card ticket-pending">
+            <article v-for="card in displayedBoard.pending" :key="card.id" class="ticket-card ticket-pending">
               <div class="ticket-head">
                 <div class="pickup-time-group tabular-nums">
                   <span class="pickup-tag">预约取餐</span>
@@ -277,7 +350,7 @@ onBeforeUnmount(() => {
                 <div class="ticket-meta-right">
                   <span class="order-tail tabular-nums">#{{ card.orderNo.slice(-4) }}</span>
                   <span class="wait-pill tabular-nums">
-                    已等 {{ diffMinutes(card.paidAt, board.serverTime) }}m
+                    已等 {{ diffMinutes(card.paidAt, displayedBoard.serverTime) }}m
                   </span>
                 </div>
               </div>
@@ -330,16 +403,16 @@ onBeforeUnmount(() => {
                 <span class="col-en">PREPARING · 制作配齐</span>
               </div>
             </div>
-            <span class="col-count sky tabular-nums">{{ board.counts.preparing }}</span>
+            <span class="col-count sky tabular-nums">{{ displayedBoard.counts.preparing }}</span>
           </header>
 
           <div class="col-body">
-            <div v-if="board.preparing.length === 0" class="col-empty">
+            <div v-if="displayedBoard.preparing.length === 0" class="col-empty">
               暂无制作中订单
             </div>
 
             <article
-              v-for="card in board.preparing"
+              v-for="card in displayedBoard.preparing"
               :key="card.id"
               class="ticket-card ticket-preparing"
               :class="{ 'is-delayed': card.delayed }"
@@ -355,7 +428,7 @@ onBeforeUnmount(() => {
                   <span class="order-tail tabular-nums">#{{ card.orderNo.slice(-4) }}</span>
                   <span v-if="card.delayed" class="status-flag warn">已延误</span>
                   <span v-else class="wait-pill sky tabular-nums">
-                    制作 {{ diffMinutes(card.startedAt, board.serverTime) }}m
+                    制作 {{ diffMinutes(card.startedAt, displayedBoard.serverTime) }}m
                   </span>
                 </div>
               </div>
@@ -397,16 +470,16 @@ onBeforeUnmount(() => {
                 <span class="col-en">READY · 亮码核销</span>
               </div>
             </div>
-            <span class="col-count emerald tabular-nums">{{ board.counts.ready }}</span>
+            <span class="col-count emerald tabular-nums">{{ displayedBoard.counts.ready }}</span>
           </header>
 
           <div class="col-body">
-            <div v-if="board.ready.length === 0" class="col-empty">
+            <div v-if="displayedBoard.ready.length === 0" class="col-empty">
               暂无待取餐订单
             </div>
 
             <article
-              v-for="card in board.ready"
+              v-for="card in displayedBoard.ready"
               :key="card.id"
               class="ticket-card ticket-ready"
               :class="{ 'is-overdue': card.pickupOverdue }"
@@ -463,7 +536,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="summary-chips">
             <div
-              v-for="d in board.dishSummary"
+              v-for="d in displayedBoard.dishSummary"
               :key="`${d.slotId}-${d.variantId}`"
               class="summary-chip tabular-nums"
             >
@@ -473,7 +546,7 @@ onBeforeUnmount(() => {
                 <em class="num-sky">做 {{ d.preparingQty }}</em>
               </span>
             </div>
-            <span v-if="board.dishSummary.length === 0" class="dock-empty">当前无未完成菜品</span>
+            <span v-if="displayedBoard.dishSummary.length === 0" class="dock-empty">当前无未完成菜品</span>
           </div>
         </section>
 
@@ -485,7 +558,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="batch-strip">
-            <div v-for="b in activeBatches.slice(0, 3)" :key="b.id" class="mini-batch-card">
+            <div v-for="b in displayedBoard.batches.slice(0, 3)" :key="b.id" class="mini-batch-card">
               <div class="mb-info">
                 <div class="mb-title">
                   {{ b.stationName }} · {{ b.dishName }}（{{ b.specLabel }}）
@@ -512,7 +585,7 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- 副视图：工位排程批次与菜品汇总全览 -->
-    <template v-else-if="board && kitchen.viewMode === 'schedule'">
+    <template v-else-if="displayedBoard && kitchen.viewMode === 'schedule'">
       <div class="schedule-grid">
         <section class="schedule-panel">
           <div class="dock-head">
@@ -521,7 +594,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="schedule-list">
             <div
-              v-for="d in board.dishSummary"
+              v-for="d in displayedBoard.dishSummary"
               :key="`${d.slotId}-${d.variantId}`"
               class="schedule-row tabular-nums"
             >
@@ -534,7 +607,7 @@ onBeforeUnmount(() => {
                 <span class="badge-sky">制作中 {{ d.preparingQty }} 份</span>
               </div>
             </div>
-            <div v-if="board.dishSummary.length === 0" class="col-empty">暂无待制作菜品汇总</div>
+            <div v-if="displayedBoard.dishSummary.length === 0" class="col-empty">暂无待制作菜品汇总</div>
           </div>
         </section>
 
@@ -544,7 +617,7 @@ onBeforeUnmount(() => {
             <span class="dock-sub">含待支付预留（heldQty &gt; 0）批次开工将被 409 BATCH_HAS_HELD 拦截</span>
           </div>
           <div class="schedule-list">
-            <div v-for="b in activeBatches" :key="b.id" class="batch-full-card">
+            <div v-for="b in displayedBoard.batches" :key="b.id" class="batch-full-card">
               <div class="bf-left">
                 <div class="bf-top">
                   <span class="station-tag">{{ b.stationName }}</span>
@@ -603,8 +676,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="isMockEnabled" class="mock-code-hints">
-          <span>M0 演示可用取餐码：</span>
+        <div v-if="isFutureMockEnabled" class="mock-code-hints">
+          <span>M4 演示可用取餐码：</span>
           <button type="button" class="hint-chip" @click="pickupCodeInput = '482916'">482916 (#0001)</button>
           <button type="button" class="hint-chip" @click="pickupCodeInput = '731045'">731045 (#0006)</button>
         </div>
@@ -642,6 +715,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    </template>
   </div>
 </template>
 
@@ -652,6 +726,94 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 14px;
   min-height: 0;
+}
+
+.m1-demo-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.demo-banner-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.demo-tag {
+  background: #f59e0b;
+  color: #0b111c;
+  font-size: 11px;
+  font-weight: 900;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.demo-banner-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.demo-toggle-btn {
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  background: rgba(11, 17, 28, 0.55);
+  color: #fef3c7;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.demo-toggle-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.25);
+}
+
+.kds-empty-panel {
+  flex: 1;
+  min-height: 360px;
+  background: #131c2b;
+  border: 1px dashed #334155;
+  border-radius: 14px;
+  padding: 40px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  color: #cbd5e1;
+}
+
+.kds-empty-panel h2 {
+  margin: 0;
+  font-size: 20px;
+  color: #f8fafc;
+}
+
+.kds-empty-panel p {
+  margin: 0;
+  font-size: 14px;
+  color: #94a3b8;
+  max-width: 560px;
+  line-height: 1.6;
+}
+
+.kds-empty-panel code {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  padding: 1px 6px;
+  border-radius: 5px;
 }
 
 .kds-alert-strip {

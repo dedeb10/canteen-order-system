@@ -1,15 +1,28 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { isMockEnabled } from '@/api/client'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { isFutureMockEnabled } from '@/api/client'
 import { useKitchenStore } from '@/stores/kitchen'
-import { formatTimeHMS } from '@/utils/format'
+import { useSessionStore } from '@/stores/session'
+import { formatTimeHMS, ROLE_LABELS } from '@/utils/format'
 
+const router = useRouter()
 const kitchen = useKitchenStore()
+const session = useSessionStore()
 const isFullscreen = ref(false)
+const loggingOut = ref(false)
 
 const currentStall = computed(
   () => kitchen.authorizedStalls.find((s) => s.id === kitchen.stallId) ?? kitchen.authorizedStalls[0],
 )
+
+const staffScopeText = computed(() => {
+  if (!session.account) return ''
+  if (session.account.role === 'ADMIN') {
+    return `全平台档口（${kitchen.authorizedStalls.length}）`
+  }
+  return `授权 ${kitchen.authorizedStalls.length} 档口`
+})
 
 function syncFullscreenState() {
   isFullscreen.value = Boolean(document.fullscreenElement)
@@ -23,13 +36,38 @@ async function toggleFullscreen() {
       await document.exitFullscreen?.()
     }
   } catch {
-    // 浏览器沙箱限制时降级仅切换本地标记
     isFullscreen.value = !isFullscreen.value
   }
 }
 
-onMounted(() => {
+async function handleLogout() {
+  loggingOut.value = true
+  try {
+    const loggedOut = await session.logout()
+    if (loggedOut) {
+      kitchen.resetStalls()
+      await router.replace('/kitchen/login')
+    }
+  } finally {
+    loggingOut.value = false
+  }
+}
+
+watch(
+  () => session.account?.id,
+  async () => {
+    if (session.account) {
+      await kitchen.syncAuthorizedStalls(session.account)
+    }
+  },
+)
+
+onMounted(async () => {
   document.addEventListener('fullscreenchange', syncFullscreenState)
+  await session.ensureInitialized()
+  if (session.account) {
+    await kitchen.syncAuthorizedStalls(session.account)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -45,14 +83,29 @@ onBeforeUnmount(() => {
         <div class="kds-title-block">
           <div class="kds-title-row">
             <h1 class="kds-title">后厨备餐调度大屏</h1>
-            <span class="kds-env-pill">{{ isMockEnabled ? '契约 Mock' : '3s 实时轮询' }}</span>
+            <span class="kds-env-pill" :class="{ demo: isFutureMockEnabled }">
+              {{ isFutureMockEnabled ? 'M1 演示看板（M4 接入实单）' : '3s 实时轮询' }}
+            </span>
           </div>
-          <div class="kds-sub">{{ currentStall?.pickupLocation }} · 供餐日 {{ kitchen.serviceDate }}</div>
+          <div class="kds-sub">
+            {{
+              currentStall
+                ? `${currentStall.pickupLocation} · 供餐日 ${kitchen.serviceDate}`
+                : '当前账号暂未绑定可用档口'
+            }}
+          </div>
         </div>
 
         <label class="stall-select-wrap" aria-label="切换授权档口">
-          <span class="select-label">当前档口</span>
-          <select v-model="kitchen.stallId" class="stall-select">
+          <span class="select-label">授权档口</span>
+          <select
+            v-model="kitchen.stallId"
+            class="stall-select"
+            :disabled="kitchen.authorizedStalls.length === 0 || kitchen.loadingStalls"
+          >
+            <option v-if="kitchen.authorizedStalls.length === 0" value="">
+              {{ kitchen.loadingStalls ? '加载授权档口...' : '暂无授权档口' }}
+            </option>
             <option v-for="s in kitchen.authorizedStalls" :key="s.id" :value="s.id">
               #{{ s.id }} {{ s.name }}
             </option>
@@ -104,7 +157,12 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <button type="button" class="kds-btn accent" @click="kitchen.openPickupModal()">
+        <button
+          type="button"
+          class="kds-btn accent"
+          :disabled="!kitchen.stallId"
+          @click="kitchen.openPickupModal()"
+        >
           查码核销
         </button>
 
@@ -121,6 +179,17 @@ onBeforeUnmount(() => {
           {{ isFullscreen ? '退出全屏' : '全屏模式' }}
         </button>
 
+        <div v-if="session.account" class="staff-identity">
+          <span class="staff-avatar">{{ session.account.loginName.slice(0, 1).toUpperCase() }}</span>
+          <div class="staff-meta">
+            <strong>{{ session.account.loginName }}</strong>
+            <span>{{ ROLE_LABELS[session.account.role] }} · {{ staffScopeText }}</span>
+          </div>
+          <button type="button" class="logout-btn" :disabled="loggingOut" @click="handleLogout">
+            退出
+          </button>
+        </div>
+
         <div class="portal-nav">
           <router-link class="kds-link" to="/student">学生端</router-link>
           <router-link class="kds-link" to="/admin">管理后台</router-link>
@@ -129,6 +198,10 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="kds-main">
+      <div v-if="session.logoutError" class="kds-logout-alert" role="alert">
+        <span>{{ session.logoutError }}</span>
+        <button type="button" class="kds-alert-close" @click="session.clearLogoutError()">×</button>
+      </div>
       <router-view />
     </main>
   </div>
@@ -175,6 +248,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .kds-title {
@@ -186,12 +260,18 @@ onBeforeUnmount(() => {
 
 .kds-env-pill {
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
   color: #93c5fd;
   background: rgba(59, 130, 246, 0.16);
   border: 1px solid rgba(59, 130, 246, 0.35);
   padding: 2px 8px;
   border-radius: 999px;
+}
+
+.kds-env-pill.demo {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 .kds-sub {
@@ -341,10 +421,15 @@ onBeforeUnmount(() => {
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 
-.kds-btn:hover,
+.kds-btn:hover:not(:disabled),
 .kds-link:hover {
   background: #24334b;
   border-color: #475569;
+}
+
+.kds-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .kds-btn.accent {
@@ -353,13 +438,67 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
-.kds-btn.accent:hover {
+.kds-btn.accent:hover:not(:disabled) {
   background: #047857;
 }
 
 .kds-btn.active {
   border-color: #f59e0b;
   color: #fcd34d;
+}
+
+.staff-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 8px;
+  border-radius: 10px;
+  background: #0b111c;
+  border: 1px solid #334155;
+}
+
+.staff-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #f59e0b;
+  color: #0b111c;
+  font-size: 12px;
+  font-weight: 900;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.staff-meta {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.staff-meta strong {
+  font-size: 12px;
+  color: #f8fafc;
+}
+
+.staff-meta span {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.logout-btn {
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 5px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.logout-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.25);
 }
 
 .portal-nav {
@@ -373,6 +512,29 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+.kds-logout-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.18);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.kds-alert-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  cursor: pointer;
 }
 
 @media (max-width: 1400px) {

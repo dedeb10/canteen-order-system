@@ -78,6 +78,11 @@ export interface Account {
   enabled: boolean
 }
 
+/** 平台账号管理对象（对齐 openapi-v0.3.0 AdminAccount，与认证会话 Account 解耦） */
+export interface AdminAccount extends Account {
+  version: number
+}
+
 export interface Canteen {
   id: string
   name: string
@@ -116,6 +121,8 @@ export interface Variant {
   batchMinutes: number
   enabled: boolean
 }
+
+export type VariantInput = Omit<Variant, 'id'> & { id?: string }
 
 export interface Dish {
   id: string

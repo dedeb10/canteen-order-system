@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { adminApi } from '@/api/client'
+import { adminApi, isFutureMockEnabled } from '@/api/client'
 import type { PaymentChannel, PaymentException, PaymentState, RefundState } from '@/types/api'
 import {
   createIdempotencyKey,
@@ -35,6 +35,14 @@ onMounted(loadExceptions)
 
 <template>
   <section class="admin-page">
+    <el-alert
+      v-if="isFutureMockEnabled"
+      title="M1 阶段提示：异常资金与退款查证功能属于 M3 支付对账模块，当前页面展示契约演示数据。"
+      type="info"
+      show-icon
+      :closable="false"
+    />
+
     <el-alert v-if="feedback" :title="feedback" type="success" show-icon closable />
 
     <div class="table-card">

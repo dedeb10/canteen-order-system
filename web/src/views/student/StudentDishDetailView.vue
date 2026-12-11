@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { publicApi } from '@/api/client'
+import { isM1MockEnabled, publicApi } from '@/api/client'
 import { useCartStore } from '@/stores/cart'
 import type { MenuItem, Stall } from '@/types/api'
-import { DEFAULT_SERVICE_DATE, formatFenToYuan } from '@/utils/format'
+import { formatFenToYuan, getDefaultServiceDate } from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -15,9 +15,14 @@ const siblingSpecs = ref<MenuItem[]>([])
 const stall = ref<Stall | null>(null)
 const quantity = ref(1)
 const loading = ref(false)
+const loadError = ref('')
 const addedHint = ref('')
 
-const isSoldOut = computed(() => !item.value || !item.value.onSale || item.value.availableQty <= 0)
+const isOffSale = computed(() => Boolean(item.value && !item.value.onSale))
+const isSoldOut = computed(() => Boolean(item.value && item.value.onSale && item.value.availableQty <= 0))
+const isUnavailable = computed(() => !item.value || isOffSale.value || isSoldOut.value)
+const unavailableText = computed(() => (isOffSale.value ? '档口已停售' : '今日已售罄'))
+
 const subtotalFen = computed(() => (item.value ? item.value.unitPriceFen * quantity.value : 0))
 const stockPercent = computed(() => {
   if (!item.value || item.value.quota <= 0) return 0
@@ -25,7 +30,12 @@ const stockPercent = computed(() => {
 })
 
 async function loadDetail(menuItemId: string) {
+  if (!menuItemId) {
+    loadError.value = '无效的菜品编号'
+    return
+  }
   loading.value = true
+  loadError.value = ''
   try {
     const detail = await publicApi.getMenuItem(menuItemId)
     item.value = detail
@@ -33,10 +43,11 @@ async function loadDetail(menuItemId: string) {
 
     const [canteens, stallMenu] = await Promise.all([
       publicApi.listCanteens(),
-      publicApi.getMenu(detail.stallId, detail.serviceDate || DEFAULT_SERVICE_DATE),
+      publicApi.getMenu(detail.stallId, detail.serviceDate || getDefaultServiceDate(isM1MockEnabled)),
     ])
     siblingSpecs.value = stallMenu.filter((m) => m.dishId === detail.dishId)
 
+    stall.value = null
     for (const c of canteens) {
       const stalls = await publicApi.listStalls(c.id)
       const found = stalls.find((s) => s.id === detail.stallId)
@@ -45,6 +56,10 @@ async function loadDetail(menuItemId: string) {
         break
       }
     }
+  } catch (err) {
+    item.value = null
+    siblingSpecs.value = []
+    loadError.value = err instanceof Error ? err.message : '加载菜品详情失败'
   } finally {
     loading.value = false
   }
@@ -56,7 +71,7 @@ function switchSpec(specItem: MenuItem) {
 }
 
 function handleAddToCart() {
-  if (!item.value || !stall.value || isSoldOut.value) return
+  if (!item.value || !stall.value || isUnavailable.value) return
   const res = cart.addItem(item.value, stall.value, quantity.value)
   addedHint.value =
     res === 'switched_stall'
@@ -71,14 +86,14 @@ watch(
   () => route.params.id,
   (id) => {
     if (typeof id === 'string' && id) {
-      loadDetail(id)
+      void loadDetail(id)
     }
   },
 )
 
 onMounted(() => {
-  const id = String(route.params.id || '81')
-  loadDetail(id)
+  const id = typeof route.params.id === 'string' ? route.params.id : ''
+  void loadDetail(id)
 })
 </script>
 
@@ -86,12 +101,26 @@ onMounted(() => {
   <section class="dish-detail-page">
     <div v-if="loading" class="loading-box">正在加载菜品详情...</div>
 
+    <div v-else-if="loadError" class="error-card" role="alert">
+      <div class="error-title">无法加载该菜品</div>
+      <p class="error-desc">{{ loadError }}</p>
+      <div class="error-actions">
+        <button type="button" class="retry-btn" @click="loadDetail(String(route.params.id || ''))">
+          重新加载
+        </button>
+        <button type="button" class="back-home-btn" @click="router.replace('/student')">
+          返回今日菜单
+        </button>
+      </div>
+    </div>
+
     <template v-else-if="item">
       <!-- 大尺寸餐品主图 -->
       <div class="hero-media">
         <img :src="item.imageUrl" :alt="item.name" class="hero-img" />
         <span class="hero-category">{{ item.category }}</span>
-        <span v-if="isSoldOut" class="hero-soldout">今日已约满</span>
+        <span v-if="isOffSale" class="hero-soldout offsale">已停售</span>
+        <span v-else-if="isSoldOut" class="hero-soldout">今日已售罄</span>
       </div>
 
       <!-- 主信息卡片 -->
@@ -99,7 +128,9 @@ onMounted(() => {
         <div class="detail-head">
           <div>
             <h1 class="detail-name">{{ item.name }}</h1>
-            <div class="detail-spec-sub">当前规格：{{ item.specLabel }}</div>
+            <div class="detail-spec-sub">
+              当前规格：{{ item.specLabel }} · 供餐日 {{ item.serviceDate }}
+            </div>
           </div>
           <div class="detail-price tabular-nums">
             {{ formatFenToYuan(item.unitPriceFen) }}
@@ -110,11 +141,12 @@ onMounted(() => {
 
         <div class="quota-block">
           <div class="quota-row tabular-nums">
-            <span>今日可售余量</span>
-            <strong>{{ item.availableQty }} / {{ item.quota }} 份</strong>
+            <span>{{ isOffSale ? '销售状态' : '今日可售余量' }}</span>
+            <strong v-if="isOffSale" class="offsale-text">档口已手动停售</strong>
+            <strong v-else>{{ item.availableQty }} / {{ item.quota }} 份</strong>
           </div>
           <div class="quota-track">
-            <div class="quota-fill" :style="{ width: `${stockPercent}%` }" />
+            <div class="quota-fill" :style="{ width: `${isOffSale ? 0 : stockPercent}%` }" />
           </div>
         </div>
       </div>
@@ -132,7 +164,9 @@ onMounted(() => {
             @click="switchSpec(sp)"
           >
             <span class="spec-chip-name">{{ sp.specLabel }}</span>
-            <span class="spec-chip-price tabular-nums">{{ formatFenToYuan(sp.unitPriceFen) }}</span>
+            <span class="spec-chip-price tabular-nums">
+              {{ !sp.onSale ? '停售' : formatFenToYuan(sp.unitPriceFen) }}
+            </span>
           </button>
         </div>
       </div>
@@ -158,7 +192,7 @@ onMounted(() => {
             v-model="quantity"
             :min="1"
             :max="Math.max(1, item.availableQty)"
-            :disabled="isSoldOut"
+            :disabled="isUnavailable"
             button-size="30"
           />
         </div>
@@ -177,10 +211,10 @@ onMounted(() => {
         <button
           type="button"
           class="primary-add-btn"
-          :disabled="isSoldOut"
+          :disabled="isUnavailable || !stall"
           @click="handleAddToCart"
         >
-          <span v-if="isSoldOut">今日已售罄</span>
+          <span v-if="isUnavailable">{{ unavailableText }}</span>
           <span v-else class="tabular-nums">
             加入购物车 · {{ formatFenToYuan(subtotalFen) }}
           </span>
@@ -203,6 +237,58 @@ onMounted(() => {
   text-align: center;
   color: #8a7f76;
   font-size: 14px;
+}
+
+.error-card {
+  margin: 16px 12px;
+  background: #ffffff;
+  border: 1px solid #f0e9e0;
+  border-radius: 14px;
+  padding: 28px 18px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.error-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #1f1916;
+}
+
+.error-desc {
+  margin: 0;
+  font-size: 13px;
+  color: #8a7f76;
+}
+
+.error-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.retry-btn,
+.back-home-btn {
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.retry-btn {
+  border: none;
+  background: #e85d26;
+  color: #ffffff;
+}
+
+.back-home-btn {
+  border: 1px solid #e6ded3;
+  background: #faf7f2;
+  color: #4b423b;
 }
 
 .hero-media {
@@ -242,6 +328,10 @@ onMounted(() => {
   font-weight: 700;
   padding: 4px 10px;
   border-radius: 999px;
+}
+
+.hero-soldout.offsale {
+  background: #475569;
 }
 
 .detail-card {
@@ -300,6 +390,10 @@ onMounted(() => {
   margin-bottom: 6px;
 }
 
+.offsale-text {
+  color: #475569;
+}
+
 .quota-track {
   height: 6px;
   border-radius: 999px;
@@ -344,6 +438,10 @@ onMounted(() => {
 .spec-chip.active {
   border-color: #e85d26;
   background: #fff5ef;
+}
+
+.spec-chip.disabled {
+  opacity: 0.65;
 }
 
 .spec-chip-name {

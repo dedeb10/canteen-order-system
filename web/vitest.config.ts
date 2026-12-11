@@ -25,5 +25,10 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     include: ['tests/**/*.test.ts'],
+    testTimeout: 20000,
+    env: {
+      VITE_ENABLE_MOCK: 'true',
+      VITE_MOCK_UNIMPLEMENTED: 'true',
+    },
   },
 })

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   Box,
   Calendar,
@@ -15,48 +15,101 @@ import {
   Timer,
   User,
 } from '@element-plus/icons-vue'
-import { isMockEnabled } from '@/api/client'
-import { DEFAULT_SERVICE_DATE } from '@/utils/format'
+import { isFutureMockEnabled, isM1MockEnabled } from '@/api/client'
+import { useSessionStore } from '@/stores/session'
+import type { Role } from '@/types/api'
+import { getDefaultServiceDate, ROLE_LABELS } from '@/utils/format'
 
 const route = useRoute()
-const collapsed = ref(false)
-const activePath = computed(() => route.path)
+const router = useRouter()
+const session = useSessionStore()
 
-const menuGroups = [
+const collapsed = ref(false)
+const loggingOut = ref(false)
+const activePath = computed(() => route.path)
+const displayDate = getDefaultServiceDate(isM1MockEnabled)
+
+interface MenuItemDef {
+  path: string
+  label: string
+  icon: unknown
+  roles: Role[]
+}
+
+const menuGroups: Array<{ title: string; items: MenuItemDef[] }> = [
   {
     title: '运营看板',
-    items: [{ path: '/admin', label: '系统概览', icon: DataAnalysis }],
+    items: [{ path: '/admin', label: '系统概览', icon: DataAnalysis, roles: ['STAFF', 'ADMIN'] }],
   },
   {
     title: '食堂基础',
     items: [
-      { path: '/admin/canteens', label: '食堂管理', icon: OfficeBuilding },
-      { path: '/admin/stalls', label: '档口管理', icon: Shop },
+      { path: '/admin/canteens', label: '食堂管理', icon: OfficeBuilding, roles: ['ADMIN'] },
+      { path: '/admin/stalls', label: '档口管理', icon: Shop, roles: ['ADMIN'] },
     ],
   },
   {
     title: '菜单与库存',
     items: [
-      { path: '/admin/dishes', label: '菜品管理', icon: Dish },
-      { path: '/admin/daily-menu', label: '每日菜单', icon: Calendar },
-      { path: '/admin/inventory', label: '库存管理', icon: Box },
+      { path: '/admin/dishes', label: '菜品管理', icon: Dish, roles: ['STAFF', 'ADMIN'] },
+      { path: '/admin/daily-menu', label: '每日菜单', icon: Calendar, roles: ['STAFF', 'ADMIN'] },
+      { path: '/admin/inventory', label: '库存管理', icon: Box, roles: ['STAFF', 'ADMIN'] },
     ],
   },
   {
     title: '履约与调度',
     items: [
-      { path: '/admin/orders', label: '订单管理', icon: List },
-      { path: '/admin/prep', label: '备餐管理', icon: Timer },
+      { path: '/admin/orders', label: '订单管理', icon: List, roles: ['STAFF', 'ADMIN'] },
+      { path: '/admin/prep', label: '备餐管理', icon: Timer, roles: ['STAFF', 'ADMIN'] },
     ],
   },
   {
     title: '资金与系统',
     items: [
-      { path: '/admin/exceptions', label: '异常资金', icon: Money },
-      { path: '/admin/accounts', label: '账号权限', icon: User },
+      { path: '/admin/exceptions', label: '异常资金', icon: Money, roles: ['ADMIN'] },
+      { path: '/admin/accounts', label: '账号权限', icon: User, roles: ['ADMIN'] },
     ],
   },
 ]
+
+const visibleMenuGroups = computed(() => {
+  const role = session.role
+  if (!role) return []
+  return menuGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => item.roles.includes(role)),
+    }))
+    .filter((group) => group.items.length > 0)
+})
+
+const envBadge = computed(() => {
+  if (isM1MockEnabled) {
+    return { type: 'warning' as const, label: 'Mock 演示模式', footer: '契约 Mock 数据源' }
+  }
+  if (isFutureMockEnabled) {
+    return { type: 'primary' as const, label: 'M1 真实后端 · M2-M4 演示', footer: 'Spring Boot + M2-M4 演示' }
+  }
+  return { type: 'success' as const, label: '全量真实后端', footer: 'Spring Boot 后端' }
+})
+
+const operatorName = computed(() => session.account?.loginName || '未登录')
+const operatorRoleLabel = computed(() =>
+  session.account ? ROLE_LABELS[session.account.role] : '访客',
+)
+const operatorInitial = computed(() => operatorName.value.slice(0, 1).toUpperCase())
+
+async function handleLogout() {
+  loggingOut.value = true
+  try {
+    const loggedOut = await session.logout()
+    if (loggedOut) {
+      await router.replace('/admin/login')
+    }
+  } finally {
+    loggingOut.value = false
+  }
+}
 </script>
 
 <template>
@@ -71,7 +124,7 @@ const menuGroups = [
       </div>
 
       <div class="sidebar-scroll">
-        <div v-for="group in menuGroups" :key="group.title" class="nav-group">
+        <div v-for="group in visibleMenuGroups" :key="group.title" class="nav-group">
           <div v-if="!collapsed" class="nav-group-title">{{ group.title }}</div>
           <router-link
             v-for="item in group.items"
@@ -90,7 +143,7 @@ const menuGroups = [
       <div v-if="!collapsed" class="sidebar-footer">
         <div class="footer-env">
           <span class="env-dot" />
-          <span>{{ isMockEnabled ? '契约 Mock 数据源' : 'Spring Boot 后端' }}</span>
+          <span>{{ envBadge.footer }}</span>
         </div>
         <div class="footer-ver">OpenAPI v0.2.0</div>
       </div>
@@ -114,7 +167,7 @@ const menuGroups = [
           <div class="page-heading">
             <span class="page-title">{{ route.meta.title || '系统概览' }}</span>
             <span class="page-sep">/</span>
-            <span class="page-date tabular-nums">供餐日 {{ DEFAULT_SERVICE_DATE }}</span>
+            <span class="page-date tabular-nums">供餐日 {{ displayDate }}</span>
           </div>
         </div>
 
@@ -123,17 +176,37 @@ const menuGroups = [
             <router-link to="/student" class="portal-link">学生订餐端</router-link>
             <router-link to="/kitchen" class="portal-link">后厨 KDS 大屏</router-link>
           </div>
-          <el-tag size="small" :type="isMockEnabled ? 'warning' : 'success'" effect="light">
-            {{ isMockEnabled ? 'Mock 模式' : '后端联调' }}
+          <el-tag size="small" :type="envBadge.type" effect="light">
+            {{ envBadge.label }}
           </el-tag>
           <div class="operator-pill">
-            <span class="avatar-dot">A</span>
-            <span class="op-name">admin01</span>
+            <span class="avatar-dot">{{ operatorInitial }}</span>
+            <div class="op-meta">
+              <span class="op-name">{{ operatorName }}</span>
+              <span class="op-role">
+                {{ operatorRoleLabel }}
+                <template v-if="session.isStaff">
+                  · {{ session.authorizedStallIds.length }} 档口
+                </template>
+              </span>
+            </div>
           </div>
+          <el-button size="small" plain type="danger" :loading="loggingOut" @click="handleLogout">
+            退出登录
+          </el-button>
         </div>
       </header>
 
       <main class="admin-main">
+        <el-alert
+          v-if="session.logoutError"
+          :title="session.logoutError"
+          type="error"
+          show-icon
+          closable
+          class="logout-alert"
+          @close="session.clearLogoutError()"
+        />
         <router-view />
       </main>
     </div>
@@ -288,14 +361,15 @@ const menuGroups = [
 }
 
 .admin-topbar {
-  height: 60px;
+  min-height: 60px;
   background: #ffffff;
   border-bottom: 1px solid #e5e7eb;
-  padding: 0 22px;
+  padding: 8px 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 12px;
   position: sticky;
   top: 0;
   z-index: 20;
@@ -349,7 +423,8 @@ const menuGroups = [
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .portal-links {
@@ -381,14 +456,12 @@ const menuGroups = [
   padding: 4px 10px 4px 5px;
   border-radius: 999px;
   background: #f3f4f6;
-  font-size: 12.5px;
-  font-weight: 600;
   color: #374151;
 }
 
 .avatar-dot {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
   background: #2563eb;
   color: #ffffff;
@@ -399,11 +472,32 @@ const menuGroups = [
   justify-content: center;
 }
 
+.op-meta {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.op-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #111827;
+}
+
+.op-role {
+  font-size: 10.5px;
+  color: #6b7280;
+}
+
 .admin-main {
   flex: 1;
   padding: 22px 24px 28px;
   max-width: 1600px;
   width: 100%;
   margin: 0 auto;
+}
+
+.logout-alert {
+  margin-bottom: 14px;
 }
 </style>

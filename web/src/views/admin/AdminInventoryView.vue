@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { adminApi } from '@/api/client'
+import { adminApi, isM1MockEnabled } from '@/api/client'
+import { ApiError } from '@/api/http'
+import { loadAuthorizedStalls } from '@/composables/useAuthorizedStalls'
+import { useSessionStore } from '@/stores/session'
 import type { MenuItem, Stall } from '@/types/api'
-import { DEFAULT_SERVICE_DATE, formatFenToYuan } from '@/utils/format'
+import { formatFenToYuan, getDefaultServiceDate } from '@/utils/format'
 
 /**
  * 库存管理页严格遵循 dev_plan.md 范围约定：
  * 首版库存范围仅涵盖每日菜单可售份数（quota / occupied / availableQty），不扩展采购食材库。
  */
+const session = useSessionStore()
 const stalls = ref<Stall[]>([])
-const selectedStallId = ref('7')
+const selectedStallId = ref('')
+const serviceDate = ref(getDefaultServiceDate(isM1MockEnabled))
 const stockFilter = ref<'ALL' | 'LOW' | 'SOLDOUT'>('ALL')
 const items = ref<MenuItem[]>([])
+const loading = ref(false)
+const feedback = ref<{ type: 'success' | 'error'; text: string } | null>(null)
 const adjustDialog = ref(false)
 const currentItem = ref<MenuItem | null>(null)
 const nextQuota = ref(0)
@@ -33,8 +40,21 @@ const filtered = computed(() =>
 )
 
 async function loadInventory() {
-  if (!selectedStallId.value) return
-  items.value = await adminApi.listMenuItems(selectedStallId.value, DEFAULT_SERVICE_DATE)
+  if (!selectedStallId.value) {
+    items.value = []
+    return
+  }
+  loading.value = true
+  try {
+    items.value = await adminApi.listMenuItems(selectedStallId.value, serviceDate.value)
+  } catch (err) {
+    feedback.value = {
+      type: 'error',
+      text: err instanceof ApiError ? err.message : '加载每日可售余量失败',
+    }
+  } finally {
+    loading.value = false
+  }
 }
 
 function openAdjust(item: MenuItem) {
@@ -45,23 +65,37 @@ function openAdjust(item: MenuItem) {
 
 async function saveQuota() {
   if (!currentItem.value) return
-  await adminApi.updateMenuItem(selectedStallId.value, currentItem.value.id, {
-    unitPriceFen: currentItem.value.unitPriceFen,
-    quota: nextQuota.value,
-    onSale: currentItem.value.onSale,
-    version: currentItem.value.version,
-  })
-  adjustDialog.value = false
-  await loadInventory()
+  feedback.value = null
+  try {
+    await adminApi.updateMenuItem(selectedStallId.value, currentItem.value.id, {
+      unitPriceFen: currentItem.value.unitPriceFen,
+      quota: nextQuota.value,
+      onSale: currentItem.value.onSale,
+      version: currentItem.value.version,
+    })
+    adjustDialog.value = false
+    feedback.value = {
+      type: 'success',
+      text: `已将「${currentItem.value.name}（${currentItem.value.specLabel}）」总配额更新为 ${nextQuota.value} 份`,
+    }
+    await loadInventory()
+  } catch (err) {
+    feedback.value = {
+      type: 'error',
+      text: err instanceof ApiError ? err.message : '更新配额失败',
+    }
+  }
 }
 
-watch(selectedStallId, loadInventory)
+watch([selectedStallId, serviceDate], loadInventory)
 
 onMounted(async () => {
-  const canteens = await adminApi.listCanteens()
-  const nested = await Promise.all(canteens.map((c) => adminApi.listStalls(c.id)))
-  stalls.value = nested.flat()
-  await loadInventory()
+  await session.ensureInitialized()
+  const { stalls: allowed } = await loadAuthorizedStalls(session.account)
+  stalls.value = allowed
+  if (allowed.length > 0) {
+    selectedStallId.value = allowed[0].id
+  }
 })
 </script>
 
@@ -88,20 +122,36 @@ onMounted(async () => {
 
     <div class="filter-bar">
       <div class="filter-left">
-        <el-select v-model="selectedStallId" style="width: 190px">
+        <el-select v-model="selectedStallId" placeholder="选择授权档口" style="width: 190px">
           <el-option v-for="s in stalls" :key="s.id" :label="`#${s.id} ${s.name}`" :value="s.id" />
         </el-select>
+        <el-date-picker
+          v-model="serviceDate"
+          type="date"
+          value-format="YYYY-MM-DD"
+          :clearable="false"
+          style="width: 145px"
+        />
         <el-radio-group v-model="stockFilter">
           <el-radio-button value="ALL">全部菜品</el-radio-button>
           <el-radio-button value="LOW">低余量预警</el-radio-button>
           <el-radio-button value="SOLDOUT">已售罄</el-radio-button>
         </el-radio-group>
       </div>
-      <span class="scope-hint">范围说明：仅管控每日菜单可售份数（供餐日 {{ DEFAULT_SERVICE_DATE }}）</span>
+      <span class="scope-hint">范围说明：仅管控每日菜单可售份数（供餐日 {{ serviceDate }}）</span>
     </div>
 
+    <el-alert
+      v-if="feedback"
+      :title="feedback.text"
+      :type="feedback.type"
+      show-icon
+      closable
+      @close="feedback = null"
+    />
+
     <div class="table-card">
-      <el-table :data="filtered" stripe>
+      <el-table v-loading="loading" :data="filtered" stripe>
         <el-table-column label="菜品规格" min-width="220">
           <template #default="{ row }">
             <div class="dish-cell">

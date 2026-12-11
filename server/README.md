@@ -1,6 +1,6 @@
 # 后端启动与验收
 
-以下 PowerShell 命令在仓库根目录执行。需要 JDK 21、Maven 3.9.4、Git 和 MySQL 8.0。Maven 从 `db/migration/` 读取迁移脚本，并从 `pom.xml` 固定的契约提交打包发布文件。若本地仅获取了后端单分支，先执行 `git fetch origin docs/m1-openapi-v0.3.0` 取得该提交。打包后的 JAR 可以独立运行。
+以下 PowerShell 命令在仓库根目录执行。需要 JDK 21、Maven 3.9.4、Git 和 MySQL 8.0。Maven 从 `db/migration/` 读取迁移脚本，并按 `pom.xml` 固定的提交和 SHA-256 校验 M1 发布文件后打包。单分支或浅克隆中缺少该对象时，Maven 会通过 `origin` 自动获取固定提交，首次构建需要具备访问 `origin` 的网络和权限。打包后的 JAR 可以独立运行。
 
 ## 准备数据库
 

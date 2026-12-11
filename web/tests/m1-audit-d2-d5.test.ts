@@ -846,6 +846,108 @@ describe('M1 Audit Fixes D2-D5 Regression Suite', () => {
       expect(createdUnboundStaff.stallIds).toEqual([])
       expect(createdUnboundStaff.version).toBe(0)
     })
+
+    it('[R4-03] aligns session_revision with backend AccountService.update() on consecutive disable PUTs, expansion, shrinkage, role change and 409 conflict', async () => {
+      const mock = createContractMockAdapter({ enforceAuth: true })
+      const client = createHttpClient({ adapter: mock.adapter })
+      const api = createApiBundle(client, client)
+
+      await api.authApi.login('admin01', '123456')
+
+      const target = (await api.adminApi.listAllAccounts()).find((a) => a.loginName === 'staff01')!
+      expect(target.role).toBe('STAFF')
+      expect(target.enabled).toBe(true)
+      expect(target.stallIds).toEqual(['7', '8'])
+      expect(target.version).toBe(0)
+      expect(mock.getSessionRevision(target.id)).toBe(0)
+
+      // 请求 A：v0 -> enabled=false（!input.enabled() 为真 -> version=1, session_revision=1）
+      const afterDisable1 = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: false,
+        stallIds: ['7', '8'],
+        version: 0,
+      })
+      expect(afterDisable1.version).toBe(1)
+      expect(afterDisable1.enabled).toBe(false)
+      expect(afterDisable1.role).toBe('STAFF')
+      expect(afterDisable1.stallIds).toEqual(['7', '8'])
+      expect(mock.getSessionRevision(target.id)).toBe(1)
+
+      // 请求 B：v1 -> 再次合法提交 enabled=false（严格对齐后端 AccountService.update(): !input.enabled() 仍为真 -> version=2, session_revision=2）
+      const afterDisable2 = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: false,
+        stallIds: ['7', '8'],
+        version: 1,
+      })
+      expect(afterDisable2.version).toBe(2)
+      expect(afterDisable2.enabled).toBe(false)
+      expect(afterDisable2.role).toBe('STAFF')
+      expect(afterDisable2.stallIds).toEqual(['7', '8'])
+      expect(mock.getSessionRevision(target.id)).toBe(2)
+
+      // 恢复启用（不改角色、不缩权）：version 推进 2 -> 3，session_revision 保持 2
+      const afterReenable = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8'],
+        version: 2,
+      })
+      expect(afterReenable.version).toBe(3)
+      expect(afterReenable.enabled).toBe(true)
+      expect(mock.getSessionRevision(target.id)).toBe(2)
+
+      // 纯扩权（['7','8'] -> ['7','8','9']）：version 推进 3 -> 4，session_revision 保持 2
+      const afterExpand = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8', '9'],
+        version: 3,
+      })
+      expect(afterExpand.version).toBe(4)
+      expect(afterExpand.stallIds).toEqual(['7', '8', '9'])
+      expect(mock.getSessionRevision(target.id)).toBe(2)
+
+      // 权限收缩（['7','8','9'] -> ['7','8']）：version 推进 4 -> 5，session_revision 推进 2 -> 3
+      const afterShrink = await api.adminApi.updateAccount(target.id, {
+        role: 'STAFF',
+        enabled: true,
+        stallIds: ['7', '8'],
+        version: 4,
+      })
+      expect(afterShrink.version).toBe(5)
+      expect(afterShrink.stallIds).toEqual(['7', '8'])
+      expect(mock.getSessionRevision(target.id)).toBe(3)
+
+      // 角色变更（STAFF -> ADMIN）：version 推进 5 -> 6，session_revision 推进 3 -> 4
+      const afterRoleChange = await api.adminApi.updateAccount(target.id, {
+        role: 'ADMIN',
+        enabled: true,
+        stallIds: [],
+        version: 5,
+      })
+      expect(afterRoleChange.version).toBe(6)
+      expect(afterRoleChange.role).toBe('ADMIN')
+      expect(afterRoleChange.stallIds).toEqual([])
+      expect(mock.getSessionRevision(target.id)).toBe(4)
+
+      // 过期版本冲突（提交旧 version=5）：返回 409 VERSION_CONFLICT，version 与 session_revision 均不递增
+      await expect(
+        api.adminApi.updateAccount(target.id, {
+          role: 'ADMIN',
+          enabled: false,
+          stallIds: [],
+          version: 5,
+        }),
+      ).rejects.toMatchObject({ httpStatus: 409, reason: 'VERSION_CONFLICT' })
+      expect(mock.getSessionRevision(target.id)).toBe(4)
+      const finalAcc = (await api.adminApi.listAllAccounts()).find((a) => a.id === target.id)!
+      expect(finalAcc.version).toBe(6)
+      expect(finalAcc.role).toBe('ADMIN')
+      expect(finalAcc.enabled).toBe(true)
+      expect(finalAcc.stallIds).toEqual([])
+    })
   })
 
   // ==================== D5：每日菜单单项启售/停售与 409 VERSION_CONFLICT ====================

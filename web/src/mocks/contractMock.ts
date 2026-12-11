@@ -1975,17 +1975,19 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
           reason: 'VERSION_CONFLICT',
         })
       }
-      const roleChanged = target.role !== body.role
-      const disabledNow = target.enabled && !body.enabled
+      // 严格对齐后端 AccountService.update()：
+      // boolean revoke = !input.enabled() || input.role() != before.role() || !stallIds.containsAll(oldStalls);
+      const roleChanged = body.role !== target.role
       const stallsShrunk = target.stallIds.some((id) => !stallIds.includes(id))
+      const revokeSession = !body.enabled || roleChanged || stallsShrunk
 
       target.role = body.role
       target.enabled = body.enabled
       target.stallIds = body.role === 'STAFF' ? stallIds : []
       target.version += 1
 
-      // session_revision 独立承担会话失效职责：仅禁用、改角色或缩减授权档口时推进
-      if (disabledNow || roleChanged || stallsShrunk) {
+      // session_revision 独立承担会话失效职责，与 version 解耦但递增条件严格对齐后端
+      if (revokeSession) {
         state.sessionRevisions[target.id] = (state.sessionRevisions[target.id] ?? 0) + 1
         if (state.currentAccountId === target.id) {
           state.currentAccountId = null

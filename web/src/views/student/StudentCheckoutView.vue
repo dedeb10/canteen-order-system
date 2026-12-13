@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { publicApi, studentApi } from '@/api/client'
+import { isFutureMockEnabled, publicApi, studentApi } from '@/api/client'
 import { ApiError } from '@/api/http'
 import { useCartStore } from '@/stores/cart'
 import { useSessionStore } from '@/stores/session'
@@ -11,7 +11,9 @@ import {
   DEFAULT_SERVICE_DATE,
   formatFenToYuan,
   formatTimeHM,
+  getDefaultServiceDate,
   getErrorReasonLabel,
+  getShanghaiDateString,
   PAYMENT_CHANNEL_LABELS,
 } from '@/utils/format'
 
@@ -19,12 +21,15 @@ const router = useRouter()
 const cart = useCartStore()
 const session = useSessionStore()
 
+const firstDate = getDefaultServiceDate(isFutureMockEnabled)
+const secondDate = isFutureMockEnabled ? '2026-12-08' : getShanghaiDateString(1)
+
 const serviceDates = [
-  { value: DEFAULT_SERVICE_DATE, label: '今天 12-07', desc: '午间供餐' },
-  { value: '2026-12-08', label: '明天 12-08', desc: '提前预约' },
+  { value: firstDate, label: `今天 ${firstDate.slice(5)}`, desc: '午间供餐' },
+  { value: secondDate, label: `明天 ${secondDate.slice(5)}`, desc: '提前预约' },
 ]
 
-const selectedDate = ref(DEFAULT_SERVICE_DATE)
+const selectedDate = ref(firstDate)
 const offers = ref<SlotOffer[]>([])
 const selectedSlotId = ref('')
 const paymentChannel = ref<PaymentChannel>('WECHAT')
@@ -167,7 +172,7 @@ function goOrdersWithoutPaying() {
 }
 
 onMounted(async () => {
-  await session.fetchMe()
+  await session.ensureInitialized()
   await ensureDemoCartIfEmpty()
   await fetchSlotOffers()
 })
@@ -175,12 +180,16 @@ onMounted(async () => {
 
 <template>
   <section class="checkout-page">
+    <div v-if="isFutureMockEnabled" class="stage-banner" role="note">
+      M1 阶段提示：当前时段试算、下单与模拟支付使用契约演示数据，真实预订与支付将在 M2/M3 阶段接入。
+    </div>
+
     <!-- 取餐档口信息卡片（严守自提场景，无配送地址/配送费/骑手） -->
     <div class="card pickup-card">
       <div class="pickup-badge-row">
         <span class="self-pickup-badge">食堂窗口自提</span>
         <span class="account-chip">
-          学号：{{ session.account?.loginName || 'student01' }}
+          学号：{{ session.account?.loginName || '未登录' }}
         </span>
       </div>
       <div class="pickup-stall-name">{{ cart.currentStall?.name || '川湘小炒档' }}</div>
@@ -398,6 +407,17 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.stage-banner {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 600;
 }
 
 .card {

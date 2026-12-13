@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { adminApi, kitchenApi } from '@/api/client'
+import { adminApi, isFutureMockEnabled, kitchenApi } from '@/api/client'
+import { loadAuthorizedStalls } from '@/composables/useAuthorizedStalls'
+import { useSessionStore } from '@/stores/session'
 import type { Batch, Shift, Slot, Stall, Station } from '@/types/api'
-import { BATCH_STATE_LABELS, DEFAULT_SERVICE_DATE, formatTimeHM, formatTimeHMS } from '@/utils/format'
+import { BATCH_STATE_LABELS, formatTimeHM, formatTimeHMS, getDefaultServiceDate } from '@/utils/format'
 
 const router = useRouter()
+const session = useSessionStore()
 
 const stalls = ref<Stall[]>([])
-const selectedStallId = ref('7')
-const serviceDate = ref(DEFAULT_SERVICE_DATE)
+const selectedStallId = ref('')
+const serviceDate = ref(getDefaultServiceDate(isFutureMockEnabled))
 const activeTab = ref<'slots' | 'stations' | 'batches'>('slots')
 
 const slots = ref<Slot[]>([])
@@ -105,15 +108,25 @@ function slotUsagePercent(slot: Slot): number {
 watch([selectedStallId, serviceDate], loadPrepData)
 
 onMounted(async () => {
-  const canteens = await adminApi.listCanteens()
-  const nested = await Promise.all(canteens.map((c) => adminApi.listStalls(c.id)))
-  stalls.value = nested.flat()
-  await loadPrepData()
+  await session.ensureInitialized()
+  const { stalls: allowed } = await loadAuthorizedStalls(session.account)
+  stalls.value = allowed
+  if (allowed.length > 0) {
+    selectedStallId.value = allowed[0].id
+  }
 })
 </script>
 
 <template>
   <section class="admin-page">
+    <el-alert
+      v-if="isFutureMockEnabled"
+      title="M1 阶段提示：「制作工位」已接入 M1 真实后端接口，取餐时段、工位班次与排程批次监控将在 M2/M4 阶段接入（当前展示契约演示数据）。"
+      type="info"
+      show-icon
+      :closable="false"
+    />
+
     <div class="filter-bar">
       <div class="filter-left">
         <el-select v-model="selectedStallId" style="width: 190px">

@@ -1,26 +1,31 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createMemoryHistory } from 'vue-router'
 import { beforeEach, describe, expect, it } from 'vitest'
 import App from '@/App.vue'
-import { resetMockState } from '@/api/client'
-import { routes } from '@/router'
+import { authApi, resetMockState } from '@/api/client'
+import { createAppRouter } from '@/router'
+import { useSessionStore } from '@/stores/session'
 
-async function mountAt(path: string) {
-  const router = createRouter({
+async function mountAt(path: string, loginAs?: { loginName: string; password?: string }) {
+  const pinia = createPinia()
+  if (loginAs) {
+    await authApi.login(loginAs.loginName, loginAs.password ?? '123456')
+  }
+  const router = createAppRouter({
     history: createMemoryHistory(),
-    routes,
+    pinia,
   })
   await router.push(path)
   await router.isReady()
 
   const wrapper = mount(App, {
     global: {
-      plugins: [createPinia(), router],
+      plugins: [pinia, router],
     },
   })
   await flushPromises()
-  return { wrapper, router }
+  return { wrapper, router, pinia }
 }
 
 describe('three-portal layouts, routing and date-switch behavior', () => {
@@ -28,11 +33,12 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     resetMockState()
   })
 
-  it('renders /student mobile home, dish detail, cart, checkout and orders without delivery terminology', async () => {
+  it('allows anonymous browsing of /student, /student/dish/:id and /student/cart without delivery terms', async () => {
     const { wrapper: home } = await mountAt('/student')
-    expect(home.text()).toContain('校园食堂预订取餐')
+    expect(home.text()).toContain('校园食堂订餐')
     expect(home.text()).toContain('原味蛋炒饭')
     expect(home.text()).toContain('12.00')
+    expect(home.text()).toContain('登录')
     expect(home.text()).not.toContain('配送费')
     expect(home.text()).not.toContain('骑手')
     home.unmount()
@@ -42,15 +48,36 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     expect(detail.text()).toContain('加入购物车')
     detail.unmount()
 
-    const { wrapper: orders } = await mountAt('/student/orders')
-    expect(orders.text()).toContain('482 916')
-    expect(orders.text()).toContain('川湘小炒档')
-    orders.unmount()
+    const { wrapper: cart } = await mountAt('/student/cart')
+    expect(cart.text()).toContain('购物车还是空的')
+    cart.unmount()
   })
 
-  // D1 结算页日期切换 UI 回归
-  it('[D1] updates available slots when switching serviceDate between 2026-12-07 and 2026-12-08 on /student/checkout', async () => {
-    const { wrapper } = await mountAt('/student/checkout')
+  it('redirects unauthenticated visitors from protected routes to portal-specific login pages', async () => {
+    const { wrapper: ordersRedirect, router: r1 } = await mountAt('/student/orders')
+    expect(r1.currentRoute.value.path).toBe('/student/login')
+    expect(r1.currentRoute.value.query.redirect).toBe('/student/orders')
+    ordersRedirect.unmount()
+
+    const { wrapper: kdsRedirect, router: r2 } = await mountAt('/kitchen')
+    expect(r2.currentRoute.value.path).toBe('/kitchen/login')
+    expect(r2.currentRoute.value.query.redirect).toBe('/kitchen')
+    kdsRedirect.unmount()
+
+    const { wrapper: adminRedirect, router: r3 } = await mountAt('/admin/canteens')
+    expect(r3.currentRoute.value.path).toBe('/admin/login')
+    expect(r3.currentRoute.value.query.redirect).toBe('/admin/canteens')
+    adminRedirect.unmount()
+  })
+
+  it('renders authenticated student orders and updates available slots when switching serviceDate on /student/checkout', async () => {
+    const { wrapper: orders } = await mountAt('/student/orders', { loginName: 'student01' })
+    expect(orders.text()).toContain('482 916')
+    expect(orders.text()).toContain('川湘小炒档')
+    expect(orders.text()).toContain('student01')
+    orders.unmount()
+
+    const { wrapper } = await mountAt('/student/checkout', { loginName: 'student01' })
     expect(wrapper.text()).toContain('12:00 - 12:15')
     expect(wrapper.text()).toContain('食堂窗口自提')
     expect(wrapper.text()).not.toContain('配送地址')
@@ -58,7 +85,6 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     const dateButtons = wrapper.findAll('.date-tile')
     expect(dateButtons.length).toBe(2)
 
-    // 切换至 2026-12-08：不应再显示 12-07 时段，应提示暂无可预约时段且提交按钮禁用
     await dateButtons[1].trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('12:00 - 12:15')
@@ -66,7 +92,6 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     expect(wrapper.text()).toContain('暂无可预约时段')
     expect((wrapper.find('.submit-btn').element as HTMLButtonElement).disabled).toBe(true)
 
-    // 切回 2026-12-07：恢复可约时段
     await dateButtons[0].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('12:00 - 12:15')
@@ -74,14 +99,26 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     wrapper.unmount()
   })
 
-  // 重点复验：单实例内连续路由切换（学生端 ↔ 后厨 KDS ↔ 管理后台全子路由）
-  it('supports continuous route switching across /student, /kitchen and all /admin pages', async () => {
-    const { wrapper, router } = await mountAt('/student')
-    const hops: Array<[string, string]> = [
+  it('supports continuous route switching across /student, /kitchen and all /admin pages with matching roles', async () => {
+    const { wrapper, router, pinia } = await mountAt('/student', { loginName: 'student01' })
+    const session = useSessionStore(pinia)
+
+    const studentHops: Array<[string, string]> = [
       ['/student/dish/81', '加入购物车'],
       ['/student/cart', '购物车还是空的'],
       ['/student/checkout', '选择取餐时间段'],
       ['/student/orders', '482 916'],
+    ]
+    for (const [path, marker] of studentHops) {
+      await router.push(path)
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe(path)
+      expect(wrapper.text()).toContain(marker)
+    }
+
+    // 切换为平台管理员，验证后厨 KDS 与全部管理后台子路由
+    await session.login('admin01', '123456')
+    const adminHops: Array<[string, string]> = [
       ['/kitchen', '后厨备餐调度大屏'],
       ['/admin', '食堂调度管理端'],
       ['/admin/canteens', '第一食堂'],
@@ -95,7 +132,7 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
       ['/admin/accounts', '创建本地账号'],
     ]
 
-    for (const [path, marker] of hops) {
+    for (const [path, marker] of adminHops) {
       await router.push(path)
       await flushPromises()
       expect(router.currentRoute.value.path).toBe(path)
@@ -105,9 +142,10 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     wrapper.unmount()
   })
 
-  it('renders /kitchen native dark three-column KDS board with action buttons', async () => {
-    const { wrapper } = await mountAt('/kitchen')
+  it('renders /kitchen native dark three-column KDS board with action buttons for authorized STAFF', async () => {
+    const { wrapper } = await mountAt('/kitchen', { loginName: 'staff01' })
     expect(wrapper.text()).toContain('后厨备餐调度大屏')
+    expect(wrapper.text()).toContain('staff01')
     expect(wrapper.text()).toContain('待备餐')
     expect(wrapper.text()).toContain('备餐中')
     expect(wrapper.text()).toContain('待取餐')

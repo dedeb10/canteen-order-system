@@ -11,6 +11,32 @@ import type {
 export const DEFAULT_SERVICE_DATE = '2026-12-07'
 
 /**
+ * 获取 Asia/Shanghai 时区的指定偏移日期（YYYY-MM-DD），供真实后端模式按当日/次日查询菜单。
+ */
+export function getShanghaiDateString(offsetDays = 0): string {
+  const now = new Date(Date.now() + offsetDays * 86400000)
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now)
+  const y = parts.find((p) => p.type === 'year')?.value ?? '2026'
+  const m = parts.find((p) => p.type === 'month')?.value ?? '12'
+  const d = parts.find((p) => p.type === 'day')?.value ?? '07'
+  return `${y}-${m}-${d}`
+}
+
+/**
+ * 根据是否启用 M1 Mock 返回默认供餐日：
+ * - Mock 模式固定使用共享联调样例日 2026-12-07
+ * - 真实后端模式默认使用 Asia/Shanghai 当天日期
+ */
+export function getDefaultServiceDate(useMockDate: boolean): string {
+  return useMockDate ? DEFAULT_SERVICE_DATE : getShanghaiDateString(0)
+}
+
+/**
  * 仅在展示层将整型“分”格式化为元字符串（如 2400 -> "¥24.00" 或 "24.00"）。
  * 使用整数运算避免浮点误差。
  */

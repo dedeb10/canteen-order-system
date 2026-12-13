@@ -2,21 +2,24 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import type { EChartsOption } from 'echarts'
-import { adminApi } from '@/api/client'
+import { adminApi, isFutureMockEnabled } from '@/api/client'
 import EChartBox from '@/components/EChartBox.vue'
+import { loadAuthorizedStalls } from '@/composables/useAuthorizedStalls'
+import { useSessionStore } from '@/stores/session'
 import type { Overview, PaymentException, Slot, Stall } from '@/types/api'
 import {
-  DEFAULT_SERVICE_DATE,
   formatDateTimeHM,
   formatFenToYuan,
   formatTimeHM,
+  getDefaultServiceDate,
   PAYMENT_CHANNEL_LABELS,
   REFUND_STATE_LABELS,
 } from '@/utils/format'
 
 const router = useRouter()
+const session = useSessionStore()
 
-const serviceDate = ref(DEFAULT_SERVICE_DATE)
+const serviceDate = ref(getDefaultServiceDate(isFutureMockEnabled))
 const selectedStallId = ref('')
 const overview = ref<Overview | null>(null)
 const exceptions = ref<PaymentException[]>([])
@@ -142,27 +145,50 @@ const slotChartOption = computed<EChartsOption>(() => {
 })
 
 async function loadOverview() {
+  const effectiveStallId = selectedStallId.value || (session.isStaff ? allStalls.value[0]?.id : undefined)
   overview.value = await adminApi.getOverview(
     serviceDate.value,
     serviceDate.value,
-    selectedStallId.value || undefined,
+    effectiveStallId || undefined,
   )
-  const slotStallId = selectedStallId.value || '7'
-  sampleSlots.value = await adminApi.listSlots(slotStallId, serviceDate.value)
+  const slotStallId = effectiveStallId || allStalls.value[0]?.id || ''
+  if (slotStallId) {
+    sampleSlots.value = await adminApi.listSlots(slotStallId, serviceDate.value)
+  } else {
+    sampleSlots.value = []
+  }
 }
 
 onMounted(async () => {
-  const canteens = await adminApi.listCanteens()
-  const stallLists = await Promise.all(canteens.map((c) => adminApi.listStalls(c.id)))
-  allStalls.value = stallLists.flat()
+  await session.ensureInitialized()
+  const { stalls } = await loadAuthorizedStalls(session.account)
+  allStalls.value = stalls
+  if (session.isStaff && stalls.length > 0) {
+    selectedStallId.value = stalls[0].id
+  }
 
-  const [, exPage] = await Promise.all([loadOverview(), adminApi.listPaymentExceptions()])
-  exceptions.value = exPage.records
+  const tasks: Promise<unknown>[] = [loadOverview()]
+  if (session.isAdmin) {
+    tasks.push(
+      adminApi.listPaymentExceptions().then((exPage) => {
+        exceptions.value = exPage.records
+      }),
+    )
+  }
+  await Promise.all(tasks)
 })
 </script>
 
 <template>
   <section class="overview-page">
+    <el-alert
+      v-if="isFutureMockEnabled"
+      title="M1 阶段提示：运营报表（/reports/overview）、分时段饱和度与异常资金台账当前使用契约演示数据，将在 M2–M4 接入真实汇总。"
+      type="info"
+      show-icon
+      :closable="false"
+    />
+
     <!-- 顶部筛选栏 -->
     <div class="toolbar-card">
       <div class="toolbar-left">
@@ -186,7 +212,7 @@ onMounted(async () => {
             style="width: 190px"
             @change="loadOverview"
           >
-            <el-option label="全部档口汇总" value="" />
+            <el-option v-if="session.isAdmin" label="全部档口汇总" value="" />
             <el-option
               v-for="s in allStalls"
               :key="s.id"
@@ -282,8 +308,8 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- 异常资金与待处理退款快捷表格 -->
-    <div class="panel-card">
+    <!-- 异常资金与待处理退款快捷表格（仅平台管理员可见） -->
+    <div v-if="session.isAdmin" class="panel-card">
       <div class="panel-head">
         <div>
           <h3>异常资金与退款预警</h3>

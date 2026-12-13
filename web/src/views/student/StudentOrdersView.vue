@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { studentApi } from '@/api/client'
+import { isFutureMockEnabled, studentApi } from '@/api/client'
+import { useSessionStore } from '@/stores/session'
 import type { Order, OrderState } from '@/types/api'
 import {
   createIdempotencyKey,
@@ -15,6 +16,7 @@ import {
 
 type TabKey = 'ALL' | 'ACTIVE' | 'READY' | 'DONE'
 
+const session = useSessionStore()
 const activeFilter = ref<TabKey>('ALL')
 const orders = ref<Order[]>([])
 const loading = ref(false)
@@ -72,6 +74,9 @@ async function loadOrders() {
   try {
     const page = await studentApi.myOrders()
     orders.value = page.records
+  } catch (err) {
+    orders.value = []
+    noticeText.value = err instanceof Error ? err.message : '加载订单失败'
   } finally {
     loading.value = false
   }
@@ -123,6 +128,15 @@ onMounted(loadOrders)
 
 <template>
   <section class="orders-page">
+    <div v-if="session.account" class="account-strip">
+      <span>当前登录学号：<strong>{{ session.account.loginName }}</strong></span>
+      <span class="strip-tag">窗口凭码自提</span>
+    </div>
+
+    <div v-if="isFutureMockEnabled" class="stage-banner" role="note">
+      M1 阶段提示：当前订单列表与状态流转展示契约演示数据，真实订单履约将在 M2/M3 阶段接入。
+    </div>
+
     <div class="filter-tabs" role="tablist">
       <button
         v-for="tab in tabs"
@@ -313,6 +327,38 @@ onMounted(loadOrders)
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.account-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #ffffff;
+  border: 1px solid #f0e9e0;
+  border-radius: 11px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  color: #4b423b;
+}
+
+.strip-tag {
+  font-size: 11px;
+  font-weight: 700;
+  color: #15803d;
+  background: #ecfdf3;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.stage-banner {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 600;
 }
 
 .filter-tabs {

@@ -8,6 +8,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import com.canteen.exception.ApiException;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -258,6 +260,131 @@ class M2TransactionTest extends M2HttpSupport {
                 connection.rollback();
             }
         }
+    }
+
+    @Test
+    void simultaneousCommandsFinishWithinOneBudgetEvenWhenDayLockSaturatesPool() throws Exception {
+        var m = meal();
+        var input = order(m.slot(), rice(m, 1));
+        var clients = new ArrayList<Client>();
+        for (int i = 0; i < 16; i++) {
+            clients.add(client("STUDENT", null));
+        }
+        var before = resources();
+        var gate = new CyclicBarrier(clients.size());
+        var calls = new ArrayList<Future<Reply>>();
+        try (var pool = Executors.newFixedThreadPool(clients.size());
+             var connection = dataSource.getConnection();
+             var lock = connection.prepareStatement(
+                     "SELECT * FROM stall_day WHERE stall_id=? AND service_date=? FOR UPDATE")) {
+            connection.setAutoCommit(false);
+            lock.setString(1, stall);
+            lock.setString(2, m.date());
+            assertThat(lock.executeQuery().next()).isTrue();
+            for (var client : clients) {
+                calls.add(pool.submit(() -> {
+                    gate.await(5, SECONDS);
+                    long start = System.nanoTime();
+                    var reply = client.command(ORDERS, input);
+                    assertThat(System.nanoTime() - start).isLessThan(SECONDS.toNanos(8));
+                    return reply;
+                }));
+            }
+            for (var call : calls) {
+                call.get(10, SECONDS).error(503, "RESOURCE_BUSY");
+            }
+            connection.rollback();
+        }
+        assertThat(resources()).usingRecursiveComparison().isEqualTo(before);
+    }
+
+    @Test
+    void poolExhaustionBeforeSessionLookupReturnsBusyWithoutReserving() throws Exception {
+        var m = meal();
+        var input = order(m.slot(), rice(m, 1));
+        var key = key();
+        var before = resources();
+        var held = new ArrayList<java.sql.Connection>();
+        try {
+            int size = dataSource.unwrap(com.zaxxer.hikari.HikariDataSource.class).getMaximumPoolSize();
+            for (int i = 0; i < size; i++) {
+                held.add(dataSource.getConnection());
+            }
+            long start = System.nanoTime();
+            alice.command(ORDERS, input, key).error(503, "RESOURCE_BUSY");
+            assertThat(System.nanoTime() - start).isLessThan(SECONDS.toNanos(8));
+        } finally {
+            for (var connection : held) {
+                connection.close();
+            }
+        }
+        assertThat(resources()).usingRecursiveComparison().isEqualTo(before);
+        alice.command(ORDERS, input, key).ok();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void springSqlDeadlineAfterInventoryWriteRollsBackTheWholeCommand(boolean slowQuery) {
+        var m = meal();
+        var input = order(m.slot(), rice(m, 1));
+        var before = resources();
+        var key = key();
+        probe.after = method -> {
+            if (method.endsWith("OrderMapper.takeMenu")) {
+                var holder = (ConnectionHolder) TransactionSynchronizationManager.getResource(dataSource);
+                assertThat(holder.hasTimeout()).isTrue();
+                if (slowQuery) {
+                    jdbc.execute("DO SLEEP(10)");
+                } else {
+                    holder.setTimeoutInMillis(0);
+                }
+            }
+        };
+        long start = System.nanoTime();
+        alice.command(ORDERS, input, key).error(503, "RESOURCE_BUSY");
+        assertThat(System.nanoTime() - start).isLessThan(SECONDS.toNanos(8));
+        probe.reset();
+        assertThat(resources()).usingRecursiveComparison().isEqualTo(before);
+        alice.command(ORDERS, input, key).ok();
+    }
+
+    @Test
+    void expiredBeforeCommitRollsBackEvenAfterSuccessfulReceiptWrite() {
+        var m = meal();
+        var input = order(m.slot(), rice(m, 1));
+        var key = key();
+        var before = resources();
+        var outcomes = new CopyOnWriteArrayList<Integer>();
+        probe.after = method -> {
+            if (method.endsWith("CommandMapper.complete")) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void beforeCommit(boolean readOnly) {
+                        // 模拟最后一次 SQL 后的阻塞，此时已经没有下一次查询来触发超时检查。
+                        try {
+                            Thread.sleep(6700);
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(ex);
+                        }
+                    }
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        outcomes.add(status);
+                    }
+                });
+            }
+        };
+        long start = System.nanoTime();
+        alice.command(ORDERS, input, key).error(503, "RESOURCE_BUSY");
+        assertThat(System.nanoTime() - start).isLessThan(SECONDS.toNanos(8));
+        probe.reset();
+        assertThat(outcomes).containsExactly(TransactionSynchronization.STATUS_ROLLED_BACK);
+        assertThat(resources()).usingRecursiveComparison().isEqualTo(before);
+        var created = alice.command(ORDERS, input, key).ok();
+        assertThat(alice.command(ORDERS, input, key).ok()).isEqualTo(created);
+        assertThat(slotQty(m.slot())).isOne();
     }
 
     @ParameterizedTest

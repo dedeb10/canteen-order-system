@@ -52,14 +52,14 @@ public class OrderCommands {
         this.json = json;
     }
 
-    public JsonNode create(SessionIdentity actor, String key, CreateOrder input) {
+    public JsonNode create(SessionIdentity actor, String key, CreateOrder input, long deadline) {
         long stallId = Ids.parse(input.stallId());
         long slotId = Ids.parse(input.slotId());
         var cart = Cart.from(input.items());
         var window = Window.parse(input.expectedSlotStartAt(), input.expectedSlotEndAt());
         var payload = List.of("createOrder", input.stallId(), input.slotId(),
                 input.expectedSlotStartAt(), input.expectedSlotEndAt(), cart.canonical());
-        return execute(actor, null, new Key(actor.id(), "createOrder", key), payload, () -> {
+        return execute(deadline, actor, null, new Key(actor.id(), "createOrder", key), payload, () -> {
             var slot = require(capacity.slot(stallId, slotId));
             var day = new Day(stallId, slot.serviceDate());
             var stall = transactions.lock(day, true);
@@ -68,9 +68,9 @@ public class OrderCommands {
         });
     }
 
-    public JsonNode cancel(SessionIdentity actor, String key, long orderId, long version) {
+    public JsonNode cancel(SessionIdentity actor, String key, long orderId, long version, long deadline) {
         var payload = List.of("cancelMyOrder", Long.toString(orderId), version);
-        return execute(actor, null, new Key(actor.id(), "cancelMyOrder", key), payload, () -> {
+        return execute(deadline, actor, null, new Key(actor.id(), "cancelMyOrder", key), payload, () -> {
             var day = require(orders.owned(actor.id(), orderId)).day();
             transactions.lock(day, false);
             lifecycle.cancel(actor.id(), orderId, version, day);
@@ -78,21 +78,21 @@ public class OrderCommands {
         });
     }
 
-    public JsonNode start(SessionIdentity actor, String key, long stallId, long batchId, long version) {
+    public JsonNode start(SessionIdentity actor, String key, long stallId, long batchId, long version, long deadline) {
         var payload = List.of("startBatch", Long.toString(stallId), Long.toString(batchId), version);
-        return execute(actor, stallId, new Key(actor.id(), "startBatch", key), payload, () -> {
+        return execute(deadline, actor, stallId, new Key(actor.id(), "startBatch", key), payload, () -> {
             var day = require(batches.day(stallId, batchId));
             transactions.lock(day, false);
             return lifecycle.start(day, batchId, version);
         });
     }
 
-    private JsonNode execute(SessionIdentity actor, Long managedStall, Key key, List<?> payload, Supplier<?> action) {
+    private JsonNode execute(long end, SessionIdentity actor, Long managedStall, Key key,
+                             List<?> payload, Supplier<?> action) {
         if (!key.requestKey().matches("[A-Za-z0-9._:-]{1,128}")) {
             throw ApiException.invalid("幂等键无效");
         }
         byte[] hash = digest(payload);
-        long end = deadline();
         for (int round = 0; ; round++) {
             try {
                 return transactions.write(end, () -> {

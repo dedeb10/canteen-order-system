@@ -2,6 +2,10 @@ spring:
   application:
     name: canteen-order-system
   datasource:
+    # Session、鉴权和排程共用连接池，不能让单次排队耗尽 8 秒预算。
+    hikari:
+      connection-timeout: 1000
+      validation-timeout: 500
     url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_NAME:canteen_order_system}?connectionTimeZone=%2B08:00&forceConnectionTimeZoneToSession=true
     username: ${DB_USER}
     password: ${DB_PASSWORD}

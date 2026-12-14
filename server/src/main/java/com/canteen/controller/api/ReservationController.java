@@ -4,6 +4,7 @@ import java.util.List;
 import com.canteen.common.Ids;
 import com.canteen.common.PageResult;
 import com.canteen.common.Result;
+import com.canteen.config.CommandDeadlineFilter;
 import com.canteen.config.SessionIdentity;
 import com.canteen.dto.ReservationDTO;
 import com.canteen.service.OrderCommands;
@@ -21,6 +22,7 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -49,9 +51,10 @@ public class ReservationController {
     @Operation(operationId = "createOrder")
     @PostMapping("/student/orders")
     public JsonNode create(@AuthenticationPrincipal SessionIdentity actor,
+                           @RequestAttribute(CommandDeadlineFilter.DEADLINE) long deadline,
                            @RequestHeader("Idempotency-Key") String key,
                            @RequestBody @Valid ReservationDTO.CreateOrder input) {
-        return commands.create(actor, key, input);
+        return commands.create(actor, key, input, deadline);
     }
 
     @Operation(operationId = "myOrders")
@@ -72,16 +75,18 @@ public class ReservationController {
     @Operation(operationId = "cancelMyOrder")
     @PostMapping("/student/orders/{orderId}/cancel")
     public JsonNode cancel(@AuthenticationPrincipal SessionIdentity actor, @PathVariable String orderId,
+                           @RequestAttribute(CommandDeadlineFilter.DEADLINE) long deadline,
                            @RequestHeader("Idempotency-Key") String key,
                            @RequestBody @Valid ReservationDTO.VersionCommand input) {
-        return commands.cancel(actor, key, Ids.parse(orderId), input.version());
+        return commands.cancel(actor, key, Ids.parse(orderId), input.version(), deadline);
     }
 
     @Operation(operationId = "startBatch")
     @PostMapping("/staff/stalls/{stallId}/batches/{batchId}/start")
     public JsonNode start(@AuthenticationPrincipal SessionIdentity actor, @PathVariable String stallId,
+                          @RequestAttribute(CommandDeadlineFilter.DEADLINE) long deadline,
                           @PathVariable String batchId, @RequestHeader("Idempotency-Key") String key,
                           @RequestBody @Valid ReservationDTO.VersionCommand input) {
-        return commands.start(actor, key, Ids.parse(stallId), Ids.parse(batchId), input.version());
+        return commands.start(actor, key, Ids.parse(stallId), Ids.parse(batchId), input.version(), deadline);
     }
 }

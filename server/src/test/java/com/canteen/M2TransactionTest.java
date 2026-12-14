@@ -260,8 +260,9 @@ class M2TransactionTest extends M2HttpSupport {
         }
     }
 
-    @Test
-    void realLockTimeoutExhaustsBudgetAndRestoresConnectionSettings() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void realLockTimeoutExhaustsBudgetAndRestoresConnectionSettings(boolean jdbcFirst) throws Exception {
         var m = meal();
         int baseline = (int) number("SELECT @@SESSION.innodb_lock_wait_timeout");
         var key = key();
@@ -279,14 +280,21 @@ class M2TransactionTest extends M2HttpSupport {
             lock.setString(1, stall);
             lock.setString(2, m.date());
             assertThat(lock.executeQuery().next()).isTrue();
+            var configuration = factory.getConfiguration();
+            Integer originalTimeout = configuration.getDefaultStatementTimeout();
             try {
+                // 让 JDBC 在 InnoDB 的两秒等待上限前取消同一条日锁语句。
+                if (jdbcFirst) {
+                    configuration.setDefaultStatementTimeout(1);
+                }
                 alice.command(ORDERS, input, key).error(503, "RESOURCE_BUSY");
             } finally {
+                configuration.setDefaultStatementTimeout(originalTimeout);
                 connection.rollback();
             }
         }
         probe.reset();
-        assertThat(attempts.get()).isEqualTo(3);
+        assertThat(attempts.get()).isEqualTo(jdbcFirst ? 1 : 3);
         assertThat(number("SELECT COUNT(*) FROM command_record WHERE request_key=?", key)).isZero();
         assertThat(slotQty(m.slot())).isZero();
         var pool = new ArrayList<java.sql.Connection>();

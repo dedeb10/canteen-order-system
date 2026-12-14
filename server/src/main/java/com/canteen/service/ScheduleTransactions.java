@@ -11,6 +11,7 @@ import com.canteen.exception.ApiException;
 import com.canteen.mapper.AccountMapper;
 import com.canteen.mapper.CapacityMapper;
 import com.canteen.vo.CatalogVO;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -50,7 +51,8 @@ public class ScheduleTransactions {
             tx.setTimeout((int) seconds);
             try {
                 return tx.execute(status -> withLockTimeout(action, Math.min(2, seconds)));
-            } catch (TransactionTimedOutException ex) {
+            } catch (TransactionTimedOutException | QueryTimeoutException ex) {
+                // JDBC 可能先于 InnoDB 取消语句，事务回滚后按超时返回，不再重试。
                 throw ApiException.busy();
             } catch (RuntimeException ex) {
                 // 事务模板已完成整笔回滚，才可重取锁和快照。通信错误不能视为已回滚。

@@ -352,6 +352,8 @@ class M1IntegrationTest {
         assertThat(active.path("availableQty").asInt()).isEqualTo(7);
         assertThat(active.path("unitPriceFen").asLong()).isEqualTo(1400);
         assertThat(active.path("serviceDate").asText()).isEqualTo("2031-01-01");
+        // 还原本用例手工模拟的占用，避免把无订单来源的份数带入 M2 对账。
+        assertThat(jdbc.update("UPDATE menu_item SET occupied=0 WHERE id=? AND occupied=3", firstId)).isOne();
     }
 
     @Test
@@ -423,19 +425,29 @@ class M1IntegrationTest {
     @Test
     void migrationAndGeneratedDocumentationAreReady() throws Exception {
         flyway.validate();
-        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).contains("1", "2", "3");
+        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().getVersion()).containsExactly("1", "2", "3", "4");
         JsonNode release;
         try (var file = new ClassPathResource("static/openapi/openapi-m1-release.json").getInputStream()) {
             release = json.readTree(file);
         }
         var generated = http.getForObject("/v3/api-docs", JsonNode.class);
+        var current = http.getForObject("/openapi/openapi-m2-release.json", JsonNode.class);
         sortRequiredFields(release);
+        sortRequiredFields(current);
         sortRequiredFields(generated);
-        assertThat(generated).isEqualTo(release);
-        var api = generated.path("paths");
-        assertThat(api.size()).isEqualTo(21);
-        assertThat(api.valueStream().flatMap(JsonNode::valueStream)
+        assertThat(generated).isEqualTo(current);
+        assertThat(release.path("paths").size()).isEqualTo(21);
+        assertThat(release.path("paths").valueStream().flatMap(JsonNode::valueStream)
                 .filter(operation -> operation.has("operationId")).count()).isEqualTo(27);
+        release.path("paths").properties().forEach(entry ->
+                assertThat(generated.path("paths").path(entry.getKey())).isEqualTo(entry.getValue()));
+        release.path("components").properties().forEach(section -> section.getValue().properties().forEach(entry ->
+                assertThat(generated.path("components").path(section.getKey()).path(entry.getKey())).isEqualTo(entry.getValue())));
+        assertThat(generated.path("security")).isEqualTo(release.path("security"));
+        var api = generated.path("paths");
+        assertThat(api.size()).isEqualTo(30);
+        assertThat(api.valueStream().flatMap(JsonNode::valueStream)
+                .filter(operation -> operation.has("operationId")).count()).isEqualTo(39);
         assertThat(api.propertyStream().map(Map.Entry::getKey)).noneMatch(path ->
                 path.equals("/auth/register") || path.contains("/daily-menus"));
 

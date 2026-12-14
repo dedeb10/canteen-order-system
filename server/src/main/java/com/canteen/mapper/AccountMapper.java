@@ -19,6 +19,9 @@ public interface AccountMapper {
     @Select("SELECT " + ACCOUNT_COLUMNS + " FROM account WHERE id = #{id} FOR UPDATE")
     Account lock(long id);
 
+    @Select("SELECT " + ACCOUNT_COLUMNS + " FROM account WHERE id = #{id} FOR SHARE")
+    Account share(long id);
+
     @Select("SELECT id, password_hash FROM account WHERE login_name = #{loginName}")
     Credentials credentials(String loginName);
 

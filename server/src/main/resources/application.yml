@@ -41,8 +41,10 @@ springdoc:
   api-docs:
     version: OPENAPI_3_0
   swagger-ui:
-    urls-primary-name: M1 Release
+    urls-primary-name: M2 Release
     urls:
+      - name: M2 Release
+        url: /openapi/openapi-m2-release.json
       - name: M1 Release
         url: /openapi/openapi-m1-release.json
       - name: v0.2.0 (historical)

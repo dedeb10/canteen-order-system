@@ -1,5 +1,6 @@
 import type {
   BatchState,
+  CancelReason,
   ErrorReason,
   OrderState,
   PaymentChannel,
@@ -132,22 +133,89 @@ export const ROLE_LABELS: Record<Role, string> = {
   ADMIN: '平台管理员',
 }
 
+export const CANCEL_REASON_LABELS: Record<CancelReason, string> = {
+  USER: '本人主动取消',
+  EXPIRED: '预留超时自动释放',
+}
+
 export const ERROR_REASON_LABELS: Record<ErrorReason, string> = {
   INVALID_INPUT: '请求参数无效',
   LOGIN_REQUIRED: '请先登录账号',
   SCOPE_DENIED: '当前账号无权访问该资源',
   NOT_FOUND: '资源不存在或不可见',
-  MENU_UNAVAILABLE: '菜品已售罄或停售',
+  MENU_UNAVAILABLE: '菜品已停售或制作规格已停用',
+  MENU_SHORTAGE: '菜品当日剩余份数不足',
+  SLOT_CHANGED: '所选取餐时段起止时间已变更，请重新选择',
+  SLOT_UNAVAILABLE: '所选取餐时段已停用或已到取餐起点',
   SLOT_FULL: '当前取餐时段已约满',
   NO_PLAN: '当前时段工位排程已满',
   PRICE_CHANGED: '菜品价格已变化，请重新确认',
   STATE_CHANGED: '状态已更新，请刷新后重试',
   BATCH_HAS_HELD: '批次含待支付预留，暂不可提前开工',
   KEY_REUSED: '幂等键重复但请求内容不一致',
+  RESOURCE_BUSY: '系统繁忙，本次操作已安全回滚，请重试',
   PAYMENT_PENDING: '存在未决支付尝试，请先核实结果',
   CHANNEL_UNAVAILABLE: '支付渠道暂不可用',
   PICKUP_INVALID: '取餐码无效或不可核销',
   VERSION_CONFLICT: '数据版本已冲突，请刷新后重试',
+}
+
+/** 校验上海同日整分钟 ISO-8601 时间（秒必须为 00，偏移必须为 +08:00） */
+export const SHANGHAI_WHOLE_MINUTE_RE =
+  /^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:00\+08:00$/
+
+/** 校验十进制正 BIGINT 字符串 ID（不带前导零） */
+export const POSITIVE_BIGINT_ID_RE = /^[1-9][0-9]{0,18}$/
+
+export function isWholeMinuteShanghai(value: string): boolean {
+  return SHANGHAI_WHOLE_MINUTE_RE.test(value)
+}
+
+/** 根据供餐日与 HH:mm 组装上海整分钟时间字符串 */
+export function buildShanghaiMinuteIso(serviceDate: string, hhmm: string): string {
+  const trimmed = hhmm.trim()
+  if (/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(trimmed)) {
+    return `${serviceDate}T${trimmed}:00+08:00`
+  }
+  return `${serviceDate}T${trimmed}+08:00`
+}
+
+/** 格式化剩余倒计时（毫米级截止时刻 vs 当前时间戳），返回 mm:ss 及是否已到期 */
+export function getCountdownState(
+  holdUntil?: string,
+  nowMs = Date.now(),
+): { expired: boolean; remainingSec: number; label: string } {
+  if (!holdUntil) {
+    return { expired: false, remainingSec: 0, label: '--:--' }
+  }
+  const targetMs = Date.parse(holdUntil)
+  if (!Number.isFinite(targetMs)) {
+    return { expired: false, remainingSec: 0, label: '--:--' }
+  }
+  const diffMs = targetMs - nowMs
+  if (diffMs <= 0) {
+    return { expired: true, remainingSec: 0, label: '00:00' }
+  }
+  const remainingSec = Math.ceil(diffMs / 1000)
+  const mins = Math.floor(remainingSec / 60)
+  const secs = remainingSec % 60
+  return {
+    expired: false,
+    remainingSec,
+    label: `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`,
+  }
+}
+
+/** 将时间戳格式化为 Asia/Shanghai 事件时间（YYYY-MM-DDTHH:mm:ss+08:00） */
+export function formatShanghaiEventIso(ms: number): string {
+  const d = new Date(ms + 8 * 3600 * 1000)
+  const y = d.getUTCFullYear()
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const da = String(d.getUTCDate()).padStart(2, '0')
+  const h = String(d.getUTCHours()).padStart(2, '0')
+  const mi = String(d.getUTCMinutes()).padStart(2, '0')
+  const s = String(d.getUTCSeconds()).padStart(2, '0')
+  return `${y}-${mo}-${da}T${h}:${mi}:${s}+08:00`
 }
 
 export function getErrorReasonLabel(reason?: string): string {

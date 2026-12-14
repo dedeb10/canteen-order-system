@@ -7,6 +7,7 @@ import {
 } from 'axios'
 import {
   createSeedBatches,
+  createSeedM2StudentOrders,
   createSeedOrders,
   SEED_ACCOUNTS,
   SEED_CANTEENS,
@@ -28,10 +29,13 @@ import type {
   Board,
   Canteen,
   Cart,
+  ConfirmedItem,
   CreateOrder,
+  DemoOrder,
   Dish,
   DishCount,
   KitchenCard,
+  M2OrderState,
   MenuItem,
   Order,
   OrderItem,
@@ -47,24 +51,40 @@ import type {
   Refund,
   Role,
   Shift,
+  ShiftCreate,
+  ShiftUpdate,
   Slot,
+  SlotCreate,
   SlotOffer,
+  SlotUpdate,
   StaffOrder,
   Stall,
   Station,
   Variant,
 } from '@/types/api'
+import {
+  formatShanghaiEventIso,
+  isWholeMinuteShanghai,
+  POSITIVE_BIGINT_ID_RE,
+} from '@/utils/format'
 
 /**
- * 基于 docs/api/openapi-v0.2.0.json 的前端契约 Mock 适配器。
- * - 严格保留与后端共享的样例 ID：stallId="7"、slotId="31"/"32"/"33"/"34"、menuItemId="81"（1200 分 × 2 = 2400 分）。
- * - 严格按契约返回 code=1 / code=0 + data.reason + HTTP 400/401/403/404/409。
- * - 三端共享同一份内存业务态：学生下单支付后即刻进入后厨 KDS 看板，后厨开工/备好/核销实时反映到订单与管理端。
+ * 基于 M2 Release Contract（openapi-m2-release.json, 0.4.0-m2，继承 M1 0.3.0-m1）的前端契约 Mock 适配器。
+ * - 严格校验正 BIGINT 字符串 ID、整型分（0..MAX_SAFE_INTEGER）、同日整分钟时间、未知字段拒绝与按 menuItemId 判重。
+ * - 严格隔离正式 M2 学生订单（studentOrders，无 M3/M4 演示字段）与 M3/M4 演示订单（orders / batches）。
+ * - 严格校验账号身份归属、版本乐观锁、幂等键 (actorId, operation, key) 与全部 409 冲突优先级。
  */
+
+interface OwnedStudentOrder {
+  studentId: string
+  order: Order
+}
 
 interface MockState {
   csrfSeq: number
   idSeq: number
+  orderIdSeq: number
+  orderItemIdSeq: number
   currentToken: string | null
   currentAccountId: string | null
   currentSessionRevision: number | null
@@ -78,15 +98,20 @@ interface MockState {
   dishes: Dish[]
   menuItems: MenuItem[]
   slots: Slot[]
-  orders: Order[]
+  /** M3/M4 未来演示订单（KDS / AdminOrders 使用） */
+  orders: DemoOrder[]
+  /** M2 正式学生订单（按学生账号隔离，严格匹配 Order schema） */
+  studentOrders: OwnedStudentOrder[]
   batches: Batch[]
   paymentExceptions: PaymentException[]
   idempotencyMap: Map<string, { fingerprint: string; result: unknown }>
 }
 
 export interface ContractMockOptions {
-  /** 是否在 Mock 适配器内强制校验登录态、角色与档口权限（纯 Mock / 测试默认 true；混合模式 M2–M4 演示为 false） */
+  /** 是否在 Mock 适配器内强制校验登录态、角色与档口权限（纯 Mock / 测试默认 true；混合模式 M3–M4 演示为 false） */
   enforceAuth?: boolean
+  /** 可选自定义时钟（毫秒时间戳），用于测试预留到期与时段已开场判定 */
+  nowProvider?: () => number
 }
 
 function clone<T>(data: T): T {
@@ -120,11 +145,13 @@ function toAuthAccount(acc: AdminAccount): Account {
   }
 }
 
-function createInitialState(): MockState {
+function createInitialState(nowMs = Date.now()): MockState {
   const accounts = clone(SEED_ACCOUNTS)
   return {
     csrfSeq: 1,
     idSeq: 100,
+    orderIdSeq: 10100,
+    orderItemIdSeq: 20100,
     currentToken: null,
     currentAccountId: null,
     currentSessionRevision: null,
@@ -139,6 +166,7 @@ function createInitialState(): MockState {
     menuItems: clone(SEED_MENU_ITEMS),
     slots: clone(SEED_SLOTS),
     orders: createSeedOrders(),
+    studentOrders: createSeedM2StudentOrders(nowMs),
     batches: createSeedBatches(),
     paymentExceptions: clone(SEED_PAYMENT_EXCEPTIONS),
     idempotencyMap: new Map(),
@@ -214,16 +242,116 @@ function extractQueryParams(config: InternalAxiosRequestConfig): Record<string, 
   return merged
 }
 
-function isIsoDate(val?: string): val is string {
-  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val)
+const MAX_INT32 = 2147483647
+const MAX_SAFE_FEN = 9007199254740991
+const MAX_BIGINT = 9223372036854775807n
+const M2_ORDER_STATES: ReadonlySet<M2OrderState> = new Set([
+  'PENDING_PAYMENT',
+  'PENDING_PREP',
+  'PREPARING',
+  'CANCELLED',
+])
+
+function isIsoDate(val?: unknown): val is string {
+  if (typeof val !== 'string' || !/^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$/.test(val)) return false
+  const [y, m, d] = val.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+function isPositiveBigIntId(val: unknown): val is string {
+  if (typeof val !== 'string' || !POSITIVE_BIGINT_ID_RE.test(val)) return false
+  try {
+    return BigInt(val) <= MAX_BIGINT
+  } catch {
+    return false
+  }
 }
 
 function isPositiveInt(val: unknown): val is number {
-  return typeof val === 'number' && Number.isInteger(val) && val >= 1
+  return typeof val === 'number' && Number.isInteger(val) && val >= 1 && val <= MAX_INT32
 }
 
 function isNonNegativeInt(val: unknown): val is number {
-  return typeof val === 'number' && Number.isInteger(val) && val >= 0
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= MAX_SAFE_FEN
+}
+
+function hasOnlyAllowedKeys(obj: unknown, allowed: readonly string[]): obj is Record<string, unknown> {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
+  const allowedSet = new Set(allowed)
+  return Object.keys(obj as Record<string, unknown>).every((k) => allowedSet.has(k))
+}
+
+function isValidWholeMinuteRange(
+  serviceDate: unknown,
+  startAt: unknown,
+  endAt: unknown,
+): startAt is string {
+  if (!isIsoDate(serviceDate)) return false
+  if (typeof startAt !== 'string' || typeof endAt !== 'string') return false
+  if (!isWholeMinuteShanghai(startAt) || !isWholeMinuteShanghai(endAt)) return false
+  if (startAt.slice(0, 10) !== serviceDate || endAt.slice(0, 10) !== serviceDate) return false
+  return startAt < endAt
+}
+
+function intervalsOverlap(aStart: string, aEnd: string, bStart: string, bEnd: string): boolean {
+  return aStart < bEnd && bStart < aEnd
+}
+
+function isValidIdempotencyKey(key: string): boolean {
+  return key.length >= 1 && key.length <= 128 && /^[\x21-\x7E]+$/.test(key)
+}
+
+function compareNumericId(a: string, b: string): number {
+  const diff = BigInt(a) - BigInt(b)
+  return diff < 0n ? -1 : diff > 0n ? 1 : 0
+}
+
+function parseMinutesOfDay(iso: string): number {
+  const h = Number(iso.slice(11, 13))
+  const m = Number(iso.slice(14, 16))
+  return h * 60 + m
+}
+
+function validateConfirmedItems(
+  items: unknown,
+): { ok: true; items: ConfirmedItem[]; totalQty: number } | { ok: false; message: string } {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: false, message: '购物车明细不能为空数组' }
+  }
+  const seenIds = new Set<string>()
+  const parsed: ConfirmedItem[] = []
+  let totalQty = 0
+  for (let i = 0; i < items.length; i += 1) {
+    if (!(i in items)) {
+      return { ok: false, message: '购物车明细包含非法空项' }
+    }
+    const raw = items[i]
+    if (!hasOnlyAllowedKeys(raw, ['menuItemId', 'quantity', 'expectedUnitPriceFen'])) {
+      return { ok: false, message: '购物车明细包含未知字段或结构非法' }
+    }
+    if (
+      !isPositiveBigIntId(raw.menuItemId) ||
+      !isPositiveInt(raw.quantity) ||
+      !isNonNegativeInt(raw.expectedUnitPriceFen)
+    ) {
+      return { ok: false, message: 'menuItemId、正整数 quantity 与非负整型分 expectedUnitPriceFen 均为必填' }
+    }
+    if (seenIds.has(raw.menuItemId)) {
+      return { ok: false, message: 'items 中包含重复的 menuItemId' }
+    }
+    seenIds.add(raw.menuItemId)
+    totalQty += raw.quantity
+    if (totalQty > MAX_INT32) {
+      return { ok: false, message: '整单总份数超过上限' }
+    }
+    parsed.push({
+      menuItemId: raw.menuItemId,
+      quantity: raw.quantity,
+      expectedUnitPriceFen: raw.expectedUnitPriceFen,
+    })
+  }
+  return { ok: true, items: parsed, totalQty }
 }
 
 /** 校验请求体中的 ID 列表为严格字符串数组（拒绝非数组、数字、null、对象、混合类型与稀疏空位） */
@@ -275,16 +403,7 @@ function readHeader(config: InternalAxiosRequestConfig, name: string): string {
   return val ? String(val) : ''
 }
 
-function hasDuplicateMenuItemIds(items: Array<{ menuItemId: string }>): boolean {
-  const seen = new Set<string>()
-  for (const item of items) {
-    if (seen.has(item.menuItemId)) return true
-    seen.add(item.menuItemId)
-  }
-  return false
-}
-
-function toKitchenCard(order: Order, batches: Batch[]): KitchenCard {
+function toKitchenCard(order: DemoOrder, batches: Batch[]): KitchenCard {
   const relatedBatches = batches.filter((b) => b.paidOrderIds.includes(order.id))
   const earliestPlanStart = relatedBatches
     .map((b) => b.planStart)
@@ -306,7 +425,7 @@ function toKitchenCard(order: Order, batches: Batch[]): KitchenCard {
   }
 }
 
-function toStaffOrder(order: Order): StaffOrder {
+function toStaffOrder(order: DemoOrder): StaffOrder {
   return {
     id: order.id,
     orderNo: order.orderNo,
@@ -367,7 +486,185 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
   getSessionRevision: (accountId: string) => number
 } {
   const enforceAuth = options?.enforceAuth ?? true
-  let state = createInitialState()
+  const getNowMs = () => (options?.nowProvider ? options.nowProvider() : Date.now())
+  let state = createInitialState(getNowMs())
+
+  function isSlotStarted(slot: Slot): boolean {
+    if (!options?.nowProvider) {
+      // 默认演示模式下以样例日 11:40 为基准，保证 2026-12-07 12:00+ 样例时段可预约
+      const demoBaseIso = `${SERVICE_DATE}T11:40:00+08:00`
+      return slot.serviceDate === SERVICE_DATE ? slot.startAt <= demoBaseIso : false
+    }
+    const nowIso = formatShanghaiEventIso(getNowMs())
+    return slot.startAt <= nowIso
+  }
+
+  function findVariantForMenu(menu: MenuItem): Variant | undefined {
+    const dish = state.dishes.find((d) => d.id === menu.dishId && d.stallId === menu.stallId)
+    return dish?.variants.find((v) => v.id === menu.variantId)
+  }
+
+  function canScheduleOnSlot(
+    slot: Slot,
+    matched: Array<{ menu: MenuItem; variant: Variant; qty: number }>,
+  ): boolean {
+    if (slot.id === '33') return false
+    const slotStartMin = parseMinutesOfDay(slot.startAt)
+    const minutesByStation = new Map<string, number>()
+    for (const { variant, qty } of matched) {
+      const station = state.stations.find(
+        (st) => st.id === variant.stationId && st.stallId === slot.stallId,
+      )
+      if (!station || !station.enabled) return false
+      const batchCount = Math.ceil(qty / Math.max(1, variant.maxBatchQty))
+      const neededMinutes = batchCount * Math.max(1, variant.batchMinutes)
+      minutesByStation.set(
+        station.id,
+        (minutesByStation.get(station.id) ?? 0) + neededMinutes,
+      )
+    }
+
+    for (const [stationId, neededMinutes] of minutesByStation.entries()) {
+      const stationShifts = state.shifts.filter(
+        (sh) => sh.stationId === stationId && sh.serviceDate === slot.serviceDate,
+      )
+      if (stationShifts.length === 0) return false
+      let availableMinutes = 0
+      for (const sh of stationShifts) {
+        const shStart = parseMinutesOfDay(sh.startAt)
+        const shEnd = Math.min(parseMinutesOfDay(sh.endAt), slotStartMin)
+        if (shEnd > shStart) {
+          availableMinutes += shEnd - shStart
+        }
+      }
+      if (availableMinutes < neededMinutes) return false
+    }
+    return true
+  }
+
+  function checkCartAgainstMenu(
+    stallId: string,
+    serviceDate: string,
+    reqItems: ConfirmedItem[],
+  ):
+    | { ok: true; matched: Array<{ menu: MenuItem; variant: Variant; qty: number }>; totalFen: number }
+    | { ok: false; status: number; msg: string; data: ApiErrorData } {
+    const resolved: Array<{ req: ConfirmedItem; menu: MenuItem; variant: Variant | undefined }> = []
+    for (const req of reqItems) {
+      const menu = state.menuItems.find((m) => m.id === req.menuItemId)
+      if (!menu) {
+        return {
+          ok: false,
+          status: 404,
+          msg: `菜单项 ${req.menuItemId} 不存在`,
+          data: { reason: 'NOT_FOUND' },
+        }
+      }
+      if (menu.stallId !== stallId) {
+        return {
+          ok: false,
+          status: 400,
+          msg: '菜单项不属于指定档口，跨档口请分别试算与下单',
+          data: { reason: 'INVALID_INPUT' },
+        }
+      }
+      if (menu.serviceDate !== serviceDate) {
+        return {
+          ok: false,
+          status: 400,
+          msg: '菜单项供餐日与请求日期不一致，禁止跨日混单',
+          data: { reason: 'INVALID_INPUT' },
+        }
+      }
+      resolved.push({ req, menu, variant: findVariantForMenu(menu) })
+    }
+
+    // 严格按契约优先级校验全车，同类按数值 menuItemId 升序取首项：
+    // 1. MENU_UNAVAILABLE（停售或规格停用） -> 2. PRICE_CHANGED -> 3. MENU_SHORTAGE
+    const sorted = [...resolved].sort((a, b) => compareNumericId(a.req.menuItemId, b.req.menuItemId))
+
+    for (const entry of sorted) {
+      if (!entry.menu.onSale || !entry.variant || !entry.variant.enabled) {
+        return {
+          ok: false,
+          status: 409,
+          msg: `餐品「${entry.menu.name}（${entry.menu.specLabel}）」已停售或规格已停用`,
+          data: { reason: 'MENU_UNAVAILABLE', menuItemId: entry.menu.id },
+        }
+      }
+    }
+
+    for (const entry of sorted) {
+      if (entry.req.expectedUnitPriceFen !== entry.menu.unitPriceFen) {
+        return {
+          ok: false,
+          status: 409,
+          msg: `餐品「${entry.menu.name}」价格已变更为 ${entry.menu.unitPriceFen} 分，请重新确认`,
+          data: {
+            reason: 'PRICE_CHANGED',
+            menuItemId: entry.menu.id,
+            expectedUnitPriceFen: entry.req.expectedUnitPriceFen,
+            currentUnitPriceFen: entry.menu.unitPriceFen,
+          },
+        }
+      }
+    }
+
+    for (const entry of sorted) {
+      if (entry.menu.availableQty < entry.req.quantity) {
+        return {
+          ok: false,
+          status: 409,
+          msg: `餐品「${entry.menu.name}」剩余份数不足（当前仅余 ${entry.menu.availableQty} 份）`,
+          data: {
+            reason: 'MENU_SHORTAGE',
+            menuItemId: entry.menu.id,
+            availableQty: entry.menu.availableQty,
+          },
+        }
+      }
+    }
+
+    let totalFen = 0
+    const matched: Array<{ menu: MenuItem; variant: Variant; qty: number }> = []
+    for (const entry of resolved) {
+      const lineFen = entry.menu.unitPriceFen * entry.req.quantity
+      if (!Number.isSafeInteger(lineFen) || !Number.isSafeInteger(totalFen + lineFen) || totalFen + lineFen > MAX_SAFE_FEN) {
+        return {
+          ok: false,
+          status: 400,
+          msg: '订单金额超出安全整数范围',
+          data: { reason: 'INVALID_INPUT' },
+        }
+      }
+      totalFen += lineFen
+      matched.push({ menu: entry.menu, variant: entry.variant!, qty: entry.req.quantity })
+    }
+    return { ok: true, matched, totalFen }
+  }
+
+  function computeAlternativeSlotIds(
+    stallId: string,
+    serviceDate: string,
+    excludeSlotId: string,
+    totalQty: number,
+    matched: Array<{ menu: MenuItem; variant: Variant; qty: number }>,
+  ): string[] {
+    return state.slots
+      .filter(
+        (s) =>
+          s.stallId === stallId &&
+          s.serviceDate === serviceDate &&
+          s.id !== excludeSlotId &&
+          s.enabled &&
+          !isSlotStarted(s) &&
+          s.id !== '34' &&
+          s.remaining >= totalQty &&
+          canScheduleOnSlot(s, matched),
+      )
+      .sort((a, b) => a.startAt.localeCompare(b.startAt) || compareNumericId(a.id, b.id))
+      .map((s) => s.id)
+  }
 
   /**
    * 模拟后端每次请求实时核对数据库中的账号启用态、角色、授权档口与 session_revision（独立于 version）。
@@ -589,72 +886,57 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       return buildSuccessResponse(config, item)
     }
 
-    // 3. 学生试算时段、下单、支付与取消
+    // 3. 学生预约试算、下单、列表、详情与取消（严格对齐 M2 Release Contract 0.4.0-m2）
     if (method === 'POST' && path === '/student/slot-offers') {
       const auth = guardRoles(config, ['STUDENT'])
       if (!auth.ok) return auth.rejection
-      const body = parseJsonBody<Cart>(config.data)
-      if (
-        !body.stallId ||
-        !isIsoDate(body.serviceDate) ||
-        !Array.isArray(body.items) ||
-        !body.items.length ||
-        hasDuplicateMenuItemIds(body.items)
-      ) {
-        return buildErrorRejection(config, 400, '购物车参数无效或 items 中包含重复的 menuItemId', {
+      const rawBody = parseJsonBody<unknown>(config.data)
+      if (!hasOnlyAllowedKeys(rawBody, ['stallId', 'serviceDate', 'items'])) {
+        return buildErrorRejection(config, 400, '试算请求体包含未知字段或格式无效', {
           reason: 'INVALID_INPUT',
         })
       }
-      for (const it of body.items) {
-        if (!it.menuItemId || !isPositiveInt(it.quantity)) {
-          return buildErrorRejection(config, 400, '餐品数量必须为大于等于 1 的正整数', {
-            reason: 'INVALID_INPUT',
-          })
-        }
+      const body = rawBody as Partial<Cart>
+      if (!isPositiveBigIntId(body.stallId) || !isIsoDate(body.serviceDate)) {
+        return buildErrorRejection(config, 400, 'stallId 或 serviceDate 格式无效', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const itemsCheck = validateConfirmedItems(body.items)
+      if (!itemsCheck.ok) {
+        return buildErrorRejection(config, 400, itemsCheck.message, { reason: 'INVALID_INPUT' })
       }
 
       const stall = state.stalls.find((s) => s.id === body.stallId && s.enabled)
-      if (!stall) {
-        return buildErrorRejection(config, 404, '指定档口不存在或已停用', { reason: 'NOT_FOUND' })
-      }
-      for (const it of body.items) {
-        const menu = state.menuItems.find((m) => m.id === it.menuItemId)
-        if (!menu) {
-          return buildErrorRejection(config, 404, `菜单项 ${it.menuItemId} 不存在`, {
-            reason: 'NOT_FOUND',
-          })
-        }
-        if (menu.stallId !== body.stallId) {
-          return buildErrorRejection(config, 400, '菜单项不属于当前档口，跨档口请分别试算与下单', {
-            reason: 'INVALID_INPUT',
-          })
-        }
+      const canteen = stall ? state.canteens.find((c) => c.id === stall.canteenId && c.enabled) : null
+      if (!stall || !canteen) {
+        return buildErrorRejection(config, 404, '指定食堂或档口不存在或已停用', {
+          reason: 'NOT_FOUND',
+        })
       }
 
-      // 严格按请求供餐日筛选时段，无该日样例时返回空数组
-      const stallSlots = state.slots.filter(
-        (s) => s.stallId === body.stallId && s.serviceDate === body.serviceDate && s.enabled,
-      )
-      if (stallSlots.length === 0) {
-        return buildSuccessResponse(config, [])
+      const cartCheck = checkCartAgainstMenu(body.stallId, body.serviceDate, itemsCheck.items)
+      if (!cartCheck.ok) {
+        return buildErrorRejection(config, cartCheck.status, cartCheck.msg, cartCheck.data)
       }
 
-      for (const it of body.items) {
-        const menu = state.menuItems.find((m) => m.id === it.menuItemId)
-        if (menu && menu.serviceDate !== body.serviceDate) {
-          return buildErrorRejection(config, 400, '菜单项供餐日与试算日期不一致', {
-            reason: 'INVALID_INPUT',
-          })
-        }
-      }
+      // 仅返回同档口同日已启用且尚未到起点的时段，按起点、数值 ID 升序
+      const visibleSlots = state.slots
+        .filter(
+          (s) =>
+            s.stallId === body.stallId &&
+            s.serviceDate === body.serviceDate &&
+            s.enabled &&
+            !isSlotStarted(s),
+        )
+        .sort((a, b) => a.startAt.localeCompare(b.startAt) || compareNumericId(a.id, b.id))
 
-      const totalQty = body.items.reduce((sum, it) => sum + it.quantity, 0)
-      const offers: SlotOffer[] = stallSlots.map((slot) => {
-        if (slot.id === '33') {
-          return { slot, canBook: false, reasonCode: 'NO_PLAN' }
-        }
-        if (slot.id === '34' || slot.remaining < totalQty) {
+      const offers: SlotOffer[] = visibleSlots.map((slot) => {
+        if (slot.id === '34' || slot.remaining < itemsCheck.totalQty) {
           return { slot, canBook: false, reasonCode: 'SLOT_FULL' }
+        }
+        if (!canScheduleOnSlot(slot, cartCheck.matched)) {
+          return { slot, canBook: false, reasonCode: 'NO_PLAN' }
         }
         return { slot, canBook: true }
       })
@@ -664,43 +946,67 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
     if (method === 'POST' && path === '/student/orders') {
       const auth = guardRoles(config, ['STUDENT'])
       if (!auth.ok) return auth.rejection
-      const body = parseJsonBody<CreateOrder>(config.data)
-      if (
-        !body.stallId ||
-        !body.slotId ||
-        !Array.isArray(body.items) ||
-        !body.items.length ||
-        hasDuplicateMenuItemIds(body.items)
-      ) {
-        return buildErrorRejection(config, 400, '下单参数无效或 items 中包含重复的 menuItemId', {
-          reason: 'INVALID_INPUT',
-        })
-      }
-
-      for (const it of body.items) {
-        if (
-          !it.menuItemId ||
-          !isPositiveInt(it.quantity) ||
-          !isNonNegativeInt(it.expectedUnitPriceFen)
-        ) {
-          return buildErrorRejection(
-            config,
-            400,
-            '数量必须为正整数且预期单价（分）必须为非负整数',
-            { reason: 'INVALID_INPUT' },
-          )
-        }
-      }
+      const actorId = auth.account?.id ?? '1001'
 
       const idempKey = readHeader(config, 'Idempotency-Key')
-      if (!idempKey) {
-        return buildErrorRejection(config, 400, '缺少 Idempotency-Key 请求头', {
+      if (!isValidIdempotencyKey(idempKey)) {
+        return buildErrorRejection(config, 400, '缺少或无效的 Idempotency-Key 请求头', {
           reason: 'INVALID_INPUT',
         })
       }
 
-      const fingerprint = `createOrder:${JSON.stringify(body)}`
-      const cached = state.idempotencyMap.get(idempKey)
+      const rawBody = parseJsonBody<unknown>(config.data)
+      if (
+        !hasOnlyAllowedKeys(rawBody, [
+          'stallId',
+          'slotId',
+          'expectedSlotStartAt',
+          'expectedSlotEndAt',
+          'items',
+        ])
+      ) {
+        return buildErrorRejection(config, 400, '建单请求体包含未知字段或格式无效', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const body = rawBody as Partial<CreateOrder>
+      if (
+        !isPositiveBigIntId(body.stallId) ||
+        !isPositiveBigIntId(body.slotId) ||
+        typeof body.expectedSlotStartAt !== 'string' ||
+        typeof body.expectedSlotEndAt !== 'string' ||
+        !isValidWholeMinuteRange(
+          body.expectedSlotStartAt.slice(0, 10),
+          body.expectedSlotStartAt,
+          body.expectedSlotEndAt,
+        )
+      ) {
+        return buildErrorRejection(
+          config,
+          400,
+          'stallId、slotId 与上海同日整分钟 expectedSlotStartAt/EndAt 均为必填且须合法',
+          { reason: 'INVALID_INPUT' },
+        )
+      }
+      const itemsCheck = validateConfirmedItems(body.items)
+      if (!itemsCheck.ok) {
+        return buildErrorRejection(config, 400, itemsCheck.message, { reason: 'INVALID_INPUT' })
+      }
+
+      // 规范摘要：明细按数值 menuItemId 升序，与 JSON 行顺序无关
+      const canonicalItems = [...itemsCheck.items]
+        .sort((a, b) => compareNumericId(a.menuItemId, b.menuItemId))
+        .map((it) => [it.menuItemId, it.quantity, it.expectedUnitPriceFen])
+      const fingerprint = JSON.stringify([
+        'createOrder',
+        body.stallId,
+        body.slotId,
+        body.expectedSlotStartAt,
+        body.expectedSlotEndAt,
+        canonicalItems,
+      ])
+      const scopedKey = `${actorId}:createOrder:${idempKey}`
+      const cached = state.idempotencyMap.get(scopedKey)
       if (cached) {
         if (cached.fingerprint === fingerprint) {
           return buildSuccessResponse(config, cached.result as Order)
@@ -710,207 +1016,271 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         })
       }
 
-      // 更新任何 Mock 状态前，先校验档口、时段与菜单项的归属及供餐日一致性
       const stall = state.stalls.find((s) => s.id === body.stallId && s.enabled)
-      if (!stall) {
-        return buildErrorRejection(config, 404, '指定档口不存在或已停用', { reason: 'NOT_FOUND' })
+      const canteen = stall ? state.canteens.find((c) => c.id === stall.canteenId && c.enabled) : null
+      if (!stall || !canteen) {
+        return buildErrorRejection(config, 404, '指定食堂或档口不存在或已停用', {
+          reason: 'NOT_FOUND',
+        })
       }
-      const slot = state.slots.find((s) => s.id === body.slotId)
+      const slot = state.slots.find((s) => s.id === body.slotId && s.stallId === body.stallId)
       if (!slot) {
-        return buildErrorRejection(config, 404, '所选取餐时段不存在', { reason: 'NOT_FOUND' })
-      }
-      if (slot.stallId !== body.stallId) {
-        return buildErrorRejection(config, 400, '所选取餐时段不属于指定档口，禁止跨档口建单', {
-          reason: 'INVALID_INPUT',
+        return buildErrorRejection(config, 404, '所选取餐时段不存在或不属于指定档口', {
+          reason: 'NOT_FOUND',
         })
       }
 
-      let totalFen = 0
+      // 先校验跨档、跨日、金额越界（400）及不存在（404），以及全车菜单冲突
+      const cartCheck = checkCartAgainstMenu(body.stallId, slot.serviceDate, itemsCheck.items)
+      if (!cartCheck.ok && (cartCheck.status === 400 || cartCheck.status === 404)) {
+        return buildErrorRejection(config, cartCheck.status, cartCheck.msg, cartCheck.data)
+      }
+
+      // 校验预期时段起止是否变更（SLOT_CHANGED）
+      if (
+        slot.startAt !== body.expectedSlotStartAt ||
+        slot.endAt !== body.expectedSlotEndAt
+      ) {
+        const alternatives = cartCheck.ok
+          ? computeAlternativeSlotIds(
+              body.stallId,
+              slot.serviceDate,
+              slot.id,
+              itemsCheck.totalQty,
+              cartCheck.matched,
+            )
+          : []
+        return buildErrorRejection(config, 409, '所选取餐时段起止时间已变更，请重新选择', {
+          reason: 'SLOT_CHANGED',
+          alternativeSlotIds: alternatives,
+        })
+      }
+
+      if (!cartCheck.ok) {
+        return buildErrorRejection(config, cartCheck.status, cartCheck.msg, cartCheck.data)
+      }
+
+      const alternatives = computeAlternativeSlotIds(
+        body.stallId,
+        slot.serviceDate,
+        slot.id,
+        itemsCheck.totalQty,
+        cartCheck.matched,
+      )
+
+      if (!slot.enabled || isSlotStarted(slot)) {
+        return buildErrorRejection(config, 409, '该取餐时段已停用或已到取餐起点', {
+          reason: 'SLOT_UNAVAILABLE',
+          alternativeSlotIds: alternatives,
+        })
+      }
+      if (slot.id === '34' || slot.remaining < itemsCheck.totalQty) {
+        return buildErrorRejection(config, 409, '当前取餐时段剩余份数不足', {
+          reason: 'SLOT_FULL',
+          alternativeSlotIds: alternatives,
+        })
+      }
+      if (!canScheduleOnSlot(slot, cartCheck.matched)) {
+        return buildErrorRejection(config, 409, '当前时段工位排程已满，无法按时备齐整单', {
+          reason: 'NO_PLAN',
+          alternativeSlotIds: alternatives,
+        })
+      }
+
+      // 所有校验通过后原子预留配额并递增版本
       const orderItems: OrderItem[] = []
-      const matchedMenus: Array<{ menu: MenuItem; qty: number }> = []
-      for (const reqItem of body.items) {
-        const menu = state.menuItems.find((m) => m.id === reqItem.menuItemId)
-        if (!menu) {
-          return buildErrorRejection(config, 404, `菜单项 ${reqItem.menuItemId} 不存在`, {
-            reason: 'NOT_FOUND',
-          })
-        }
-        if (menu.stallId !== body.stallId) {
-          return buildErrorRejection(config, 400, '菜单项不属于指定档口，跨档口请分别下单', {
-            reason: 'INVALID_INPUT',
-          })
-        }
-        if (menu.serviceDate !== slot.serviceDate) {
-          return buildErrorRejection(config, 400, '菜单项供餐日与所选取餐时段日期不一致', {
-            reason: 'INVALID_INPUT',
-          })
-        }
-        if (!menu.onSale || menu.availableQty < reqItem.quantity) {
-          return buildErrorRejection(config, 409, '所选菜品余量不足或已停售', {
-            reason: 'MENU_UNAVAILABLE',
-          })
-        }
-        if (reqItem.expectedUnitPriceFen !== menu.unitPriceFen) {
-          return buildErrorRejection(config, 409, '菜品价格已变化，请重新确认', {
-            reason: 'PRICE_CHANGED',
-          })
-        }
-        const lineAmountFen = menu.unitPriceFen * reqItem.quantity
-        totalFen += lineAmountFen
-        matchedMenus.push({ menu, qty: reqItem.quantity })
+      for (const { menu, qty } of cartCheck.matched) {
+        menu.occupied += qty
+        menu.availableQty = Math.max(0, menu.quota - menu.occupied)
+        menu.version += 1
         orderItems.push({
-          id: `oi-${++state.idSeq}`,
+          id: String(++state.orderItemIdSeq),
           menuItemId: menu.id,
           variantId: menu.variantId,
           name: menu.name,
           specLabel: menu.specLabel,
           unitPriceFen: menu.unitPriceFen,
-          quantity: reqItem.quantity,
-          lineAmountFen,
+          quantity: qty,
+          lineAmountFen: menu.unitPriceFen * qty,
         })
       }
-
-      if (slot.id === '33') {
-        return buildErrorRejection(config, 409, '当前时段的炒制工位已排满', {
-          reason: 'NO_PLAN',
-          alternativeSlotIds: ['32'],
-        })
-      }
-      const totalQty = body.items.reduce((sum, it) => sum + it.quantity, 0)
-      if (slot.id === '34' || !slot.enabled || slot.remaining < totalQty) {
-        const alternatives = state.slots
-          .filter(
-            (s) =>
-              s.stallId === body.stallId &&
-              s.serviceDate === slot.serviceDate &&
-              s.enabled &&
-              s.id !== '33' &&
-              s.id !== slot.id &&
-              s.remaining >= totalQty,
-          )
-          .map((s) => s.id)
-        return buildErrorRejection(config, 409, '当前取餐时段名额已满', {
-          reason: 'SLOT_FULL',
-          alternativeSlotIds: alternatives,
-        })
-      }
-
-      // 所有校验通过后原子预留配额
-      for (const { menu, qty } of matchedMenus) {
-        menu.occupied += qty
-        menu.availableQty = Math.max(0, menu.quota - menu.occupied)
-        menu.version += 1
-      }
-      slot.occupied += totalQty
+      slot.occupied += itemsCheck.totalQty
       slot.remaining = Math.max(0, slot.quota - slot.occupied)
       slot.version += 1
 
-      const seqNo = state.orders.length + 10
+      const nowMs = getNowMs()
+      const newOrderId = String(++state.orderIdSeq)
       const created: Order = {
-        id: String(9000 + seqNo),
-        orderNo: `CO${slot.serviceDate.replace(/-/g, '')}${String(seqNo).padStart(4, '0')}`,
+        id: newOrderId,
+        orderNo: `CO${slot.serviceDate.replace(/-/g, '')}${newOrderId.slice(-4)}`,
         stallId: stall.id,
         stallName: stall.name,
         pickupLocation: stall.pickupLocation,
         slot: clone(slot),
         items: orderItems,
-        totalFen,
+        totalFen: cartCheck.totalFen,
         state: 'PENDING_PAYMENT',
-        delayed: false,
-        pickupOverdue: false,
-        version: 1,
-        createdAt: `${slot.serviceDate}T11:48:00+08:00`,
-        holdUntil: `${slot.serviceDate}T11:53:00+08:00`,
-        payments: [],
-        refunds: [],
+        version: 0,
+        createdAt: formatShanghaiEventIso(nowMs),
+        holdUntil: formatShanghaiEventIso(nowMs + 300_000),
       }
 
-      state.orders.unshift(created)
-      state.idempotencyMap.set(idempKey, { fingerprint, result: clone(created) })
+      state.studentOrders.push({ studentId: actorId, order: created })
+      state.idempotencyMap.set(scopedKey, { fingerprint, result: clone(created) })
       return buildSuccessResponse(config, created)
     }
 
     if (method === 'GET' && path === '/student/orders') {
       const auth = guardRoles(config, ['STUDENT'])
       if (!auth.ok) return auth.rejection
+      const actorId = auth.account?.id ?? '1001'
       const paging = parsePagination(params)
       if (!paging.ok) {
         return buildErrorRejection(config, 400, paging.message, { reason: 'INVALID_INPUT' })
       }
       const stateFilter = params.state ? String(params.state) : ''
-      const filtered = stateFilter
-        ? state.orders.filter((o) => o.state === stateFilter)
-        : state.orders
-      return buildSuccessResponse(config, slicePage(filtered, paging.page, paging.pageSize))
+      if (stateFilter && !M2_ORDER_STATES.has(stateFilter as M2OrderState)) {
+        return buildErrorRejection(config, 400, '无效的订单状态筛选参数 state', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const ownOrders = state.studentOrders
+        .filter((entry) => entry.studentId === actorId)
+        .map((entry) => entry.order)
+        .filter((o) => !stateFilter || o.state === stateFilter)
+        .sort(
+          (a, b) =>
+            b.createdAt.localeCompare(a.createdAt) || compareNumericId(b.id, a.id),
+        )
+      return buildSuccessResponse(config, slicePage(ownOrders, paging.page, paging.pageSize))
     }
 
     const myOrderMatch = path.match(/^\/student\/orders\/([^/]+)$/)
     if (method === 'GET' && myOrderMatch) {
       const auth = guardRoles(config, ['STUDENT'])
       if (!auth.ok) return auth.rejection
-      const order = state.orders.find((o) => o.id === myOrderMatch[1])
-      if (!order) {
+      const actorId = auth.account?.id ?? '1001'
+      const orderId = myOrderMatch[1]
+      if (!isPositiveBigIntId(orderId)) {
+        return buildErrorRejection(config, 400, '订单 ID 格式无效', { reason: 'INVALID_INPUT' })
+      }
+      const owned = state.studentOrders.find(
+        (entry) => entry.studentId === actorId && entry.order.id === orderId,
+      )
+      if (!owned) {
         return buildErrorRejection(config, 404, '订单不存在', { reason: 'NOT_FOUND' })
       }
-      return buildSuccessResponse(config, order)
+      return buildSuccessResponse(config, owned.order)
     }
 
     const cancelMatch = path.match(/^\/student\/orders\/([^/]+)\/cancel$/)
     if (method === 'POST' && cancelMatch) {
       const auth = guardRoles(config, ['STUDENT'])
       if (!auth.ok) return auth.rejection
-      const order = state.orders.find((o) => o.id === cancelMatch[1])
-      const body = parseJsonBody<{ version?: number }>(config.data)
-      if (!order) {
-        return buildErrorRejection(config, 404, '订单不存在', { reason: 'NOT_FOUND' })
+      const actorId = auth.account?.id ?? '1001'
+      const orderId = cancelMatch[1]
+      if (!isPositiveBigIntId(orderId)) {
+        return buildErrorRejection(config, 400, '订单 ID 格式无效', { reason: 'INVALID_INPUT' })
       }
-      if (order.state !== 'PENDING_PAYMENT' && order.state !== 'PENDING_PREP') {
-        return buildErrorRejection(config, 409, '订单已开始制作或已结束，不可自助取消', {
-          reason: 'STATE_CHANGED',
-          currentState: order.state,
+      const idempKey = readHeader(config, 'Idempotency-Key')
+      if (!isValidIdempotencyKey(idempKey)) {
+        return buildErrorRejection(config, 400, '缺少或无效的 Idempotency-Key 请求头', {
+          reason: 'INVALID_INPUT',
         })
       }
-      if (typeof body.version === 'number' && body.version !== order.version) {
-        return buildErrorRejection(config, 409, '订单版本已更新，请刷新后重试', {
-          reason: 'VERSION_CONFLICT',
-          currentState: order.state,
+      const rawBody = parseJsonBody<unknown>(config.data)
+      if (!hasOnlyAllowedKeys(rawBody, ['version']) || !isNonNegativeInt(rawBody.version)) {
+        return buildErrorRejection(config, 400, '取消订单必须提供合法的非负整数 version', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const reqVersion = rawBody.version as number
+
+      const owned = state.studentOrders.find(
+        (entry) => entry.studentId === actorId && entry.order.id === orderId,
+      )
+      if (!owned) {
+        return buildErrorRejection(config, 404, '订单不存在', { reason: 'NOT_FOUND' })
+      }
+
+      // 幂等重放先于版本检查（对齐 openapi-m2-release.json cancelMyOrder）
+      const fingerprint = JSON.stringify(['cancelMyOrder', orderId, reqVersion])
+      const scopedKey = `${actorId}:cancelMyOrder:${idempKey}`
+      const cached = state.idempotencyMap.get(scopedKey)
+      if (cached) {
+        if (cached.fingerprint === fingerprint) {
+          return buildSuccessResponse(config, cached.result as Order)
+        }
+        return buildErrorRejection(config, 409, '相同幂等键提交了不同请求内容', {
+          reason: 'KEY_REUSED',
         })
       }
 
-      // 回补菜单与时段余量
+      const order = owned.order
+      // 新键先比对订单版本，再查状态与预留截止
+      if (reqVersion !== order.version) {
+        return buildErrorRejection(config, 409, '订单版本已更新，请刷新并重新确认', {
+          reason: 'VERSION_CONFLICT',
+        })
+      }
+      if (order.state !== 'PENDING_PAYMENT' && order.state !== 'PENDING_PREP') {
+        return buildErrorRejection(config, 409, '订单已开始制作或已取消，不可自助取消', {
+          reason: 'STATE_CHANGED',
+        })
+      }
+      const nowMs = getNowMs()
+      if (order.state === 'PENDING_PAYMENT' && nowMs >= Date.parse(order.holdUntil)) {
+        // 预留已到期：不得按主动取消重记
+        return buildErrorRejection(config, 409, '订单预留已到期，请刷新查看最终状态', {
+          reason: 'STATE_CHANGED',
+        })
+      }
+
+      // 回补菜单与时段余量并推进版本
       const totalQty = order.items.reduce((sum, it) => sum + it.quantity, 0)
       for (const item of order.items) {
         const menu = state.menuItems.find((m) => m.id === item.menuItemId)
         if (menu) {
           menu.occupied = Math.max(0, menu.occupied - item.quantity)
           menu.availableQty = Math.max(0, menu.quota - menu.occupied)
+          menu.version += 1
         }
       }
       const slot = state.slots.find((s) => s.id === order.slot.id)
       if (slot) {
         slot.occupied = Math.max(0, slot.occupied - totalQty)
         slot.remaining = Math.max(0, slot.quota - slot.occupied)
+        slot.version += 1
+        order.slot = clone(slot)
       }
 
-      const succeededPay = order.payments.find((p) => p.state === 'SUCCEEDED')
-      if (succeededPay) {
-        order.refunds.push({
-          id: `ref-${++state.idSeq}`,
-          paymentId: succeededPay.id,
-          amountFen: succeededPay.amountFen,
-          state: 'PENDING',
-        })
-      }
       order.state = 'CANCELLED'
+      order.cancelledAt = formatShanghaiEventIso(nowMs)
+      order.cancelReason = 'USER'
+      delete order.startedAt
       order.version += 1
+
+      // 若在 M3/M4 演示流中也存在镜像订单，同步置为 CANCELLED
+      const demoMirror = state.orders.find((d) => d.id === order.id)
+      if (demoMirror) {
+        demoMirror.state = 'CANCELLED'
+        demoMirror.version = order.version
+      }
+
+      state.idempotencyMap.set(scopedKey, { fingerprint, result: clone(order) })
       return buildSuccessResponse(config, order)
     }
 
+    // M3 演示接口：支付发起（仅供历史演示/未来联调测试使用，M2 页面禁止调用）
     const payCreateMatch = path.match(/^\/student\/orders\/([^/]+)\/payments$/)
     if (method === 'POST' && payCreateMatch) {
       const auth = guardRoles(config, ['STUDENT'])
       if (!auth.ok) return auth.rejection
-      const order = state.orders.find((o) => o.id === payCreateMatch[1])
+      const actorId = auth.account?.id ?? '1001'
+      const owned = state.studentOrders.find(
+        (entry) => entry.studentId === actorId && entry.order.id === payCreateMatch[1],
+      )
+      const order = owned?.order
       const body = parseJsonBody<{ channel?: PaymentChannel }>(config.data)
       if (!order) {
         return buildErrorRejection(config, 404, '订单不存在', { reason: 'NOT_FOUND' })
@@ -929,12 +1299,28 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
         amountFen: order.totalFen,
         state: 'SUCCEEDED',
       }
-      order.payments.push(attempt)
       order.state = 'PENDING_PREP'
-      order.holdUntil = undefined
       order.version += 1
 
-      // 为新支付订单生成对应的计划批次，实时进入后厨 KDS 看板
+      const demoOrder: DemoOrder = {
+        id: order.id,
+        orderNo: order.orderNo,
+        stallId: order.stallId,
+        stallName: order.stallName,
+        pickupLocation: order.pickupLocation,
+        slot: clone(order.slot),
+        items: clone(order.items),
+        totalFen: order.totalFen,
+        state: 'PENDING_PREP',
+        delayed: false,
+        pickupOverdue: false,
+        version: order.version,
+        createdAt: order.createdAt,
+        payments: [attempt],
+        refunds: [],
+      }
+      state.orders.unshift(demoOrder)
+
       const station = state.stations.find((s) => s.stallId === order.stallId) ?? state.stations[0]
       for (const item of order.items) {
         const menu = state.menuItems.find((m) => m.id === item.menuItemId)
@@ -1693,6 +2079,13 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       const stallId = slotsMatch[1]
       const auth = guardStallAccess(config, stallId)
       if (!auth.ok) return auth.rejection
+      if (!isPositiveBigIntId(stallId)) {
+        return buildErrorRejection(config, 400, '档口 ID 格式无效', { reason: 'INVALID_INPUT' })
+      }
+      const stall = state.stalls.find((s) => s.id === stallId)
+      if (!stall) {
+        return buildErrorRejection(config, 404, '档口不存在', { reason: 'NOT_FOUND' })
+      }
       if (method === 'GET') {
         const serviceDate = params.serviceDate
         if (!isIsoDate(serviceDate)) {
@@ -1700,30 +2093,54 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
             reason: 'INVALID_INPUT',
           })
         }
-        return buildSuccessResponse(
-          config,
-          state.slots.filter((s) => s.stallId === stallId && s.serviceDate === serviceDate),
-        )
+        const list = state.slots
+          .filter((s) => s.stallId === stallId && s.serviceDate === serviceDate)
+          .sort((a, b) => a.startAt.localeCompare(b.startAt) || compareNumericId(a.id, b.id))
+        return buildSuccessResponse(config, list)
       }
       if (method === 'POST') {
-        const body = parseJsonBody<{
-          serviceDate: string
-          startAt: string
-          endAt: string
-          quota: number
-          enabled: boolean
-        }>(config.data)
+        const rawBody = parseJsonBody<unknown>(config.data)
+        if (!hasOnlyAllowedKeys(rawBody, ['serviceDate', 'startAt', 'endAt', 'quota', 'enabled'])) {
+          return buildErrorRejection(config, 400, '创建时段请求体包含未知字段或格式无效', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        const body = rawBody as Partial<SlotCreate>
+        if (
+          !isValidWholeMinuteRange(body.serviceDate, body.startAt, body.endAt) ||
+          !isPositiveInt(body.quota) ||
+          typeof body.enabled !== 'boolean'
+        ) {
+          return buildErrorRejection(
+            config,
+            400,
+            '时段须为上海同日整分钟区间（开始早于结束）、正整数 quota 及布尔 enabled',
+            { reason: 'INVALID_INPUT' },
+          )
+        }
+        // 同档口同日所有时段（含停用）不可重叠
+        const overlapped = state.slots.find(
+          (s) =>
+            s.stallId === stallId &&
+            s.serviceDate === body.serviceDate &&
+            intervalsOverlap(s.startAt, s.endAt, body.startAt!, body.endAt!),
+        )
+        if (overlapped) {
+          return buildErrorRejection(config, 409, '与同档口同日已有取餐时段重叠', {
+            reason: 'STATE_CHANGED',
+          })
+        }
         const created: Slot = {
           id: String(++state.idSeq),
           stallId,
-          serviceDate: body.serviceDate,
-          startAt: body.startAt,
-          endAt: body.endAt,
+          serviceDate: body.serviceDate!,
+          startAt: body.startAt!,
+          endAt: body.endAt!,
           quota: body.quota,
           occupied: 0,
           remaining: body.quota,
           enabled: body.enabled,
-          version: 1,
+          version: 0,
         }
         state.slots.push(created)
         return buildSuccessResponse(config, created)
@@ -1732,45 +2149,69 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
 
     const slotUpdateMatch = path.match(/^\/staff\/stalls\/([^/]+)\/slots\/([^/]+)$/)
     if (method === 'PUT' && slotUpdateMatch) {
-      const auth = guardStallAccess(config, slotUpdateMatch[1])
+      const stallId = slotUpdateMatch[1]
+      const slotId = slotUpdateMatch[2]
+      const auth = guardStallAccess(config, stallId)
       if (!auth.ok) return auth.rejection
-      const target = state.slots.find(
-        (s) => s.stallId === slotUpdateMatch[1] && s.id === slotUpdateMatch[2],
-      )
+      if (!isPositiveBigIntId(stallId) || !isPositiveBigIntId(slotId)) {
+        return buildErrorRejection(config, 400, '档口或时段 ID 格式无效', { reason: 'INVALID_INPUT' })
+      }
+      const target = state.slots.find((s) => s.stallId === stallId && s.id === slotId)
       if (!target) return buildErrorRejection(config, 404, '取餐时段不存在', { reason: 'NOT_FOUND' })
-      const body = parseJsonBody<{
-        startAt: string
-        endAt: string
-        quota: number
-        enabled: boolean
-        version: number
-      }>(config.data)
-      if (!isNonNegativeInt(body.quota) || !isNonNegativeInt(body.version)) {
-        return buildErrorRejection(config, 400, '时段配额和版本号必须为非负整数', {
+      const rawBody = parseJsonBody<unknown>(config.data)
+      if (!hasOnlyAllowedKeys(rawBody, ['startAt', 'endAt', 'quota', 'enabled', 'version'])) {
+        return buildErrorRejection(config, 400, '时段更新不允许提交 serviceDate、occupied 或未知字段', {
           reason: 'INVALID_INPUT',
         })
       }
-      if (body.version !== target.version) {
-        return buildErrorRejection(config, 409, '时段版本冲突', { reason: 'VERSION_CONFLICT' })
+      const body = rawBody as Partial<SlotUpdate>
+      if (
+        !isValidWholeMinuteRange(target.serviceDate, body.startAt, body.endAt) ||
+        !isPositiveInt(body.quota) ||
+        typeof body.enabled !== 'boolean' ||
+        !isNonNegativeInt(body.version)
+      ) {
+        return buildErrorRejection(
+          config,
+          400,
+          '时段起止须为同日整分钟区间，quota 须为正整数，version 须为非负整数',
+          { reason: 'INVALID_INPUT' },
+        )
       }
-      // 对齐 openapi-v0.2.0.json：新 quota 小于当前 occupied 或已有占用时改窗口均返回 409 STATE_CHANGED
+      // 版本冲突先于配额/改时/重叠规则判定
+      if (body.version !== target.version) {
+        return buildErrorRejection(config, 409, '时段版本已更新，请刷新并重新确认', {
+          reason: 'VERSION_CONFLICT',
+        })
+      }
       if (body.quota < target.occupied) {
         return buildErrorRejection(config, 409, '时段配额不得低于当前已占用份数', {
           reason: 'STATE_CHANGED',
-          currentState: `occupied=${target.occupied}`,
         })
       }
-      if (
-        target.occupied > 0 &&
-        (body.startAt !== target.startAt || body.endAt !== target.endAt)
-      ) {
-        return buildErrorRejection(config, 409, '已有预约占用该时段，禁止修改起止时间', {
+      const isReferenced =
+        target.occupied > 0 ||
+        state.studentOrders.some((entry) => entry.order.slot.id === target.id) ||
+        state.batches.some((b) => b.slotId === target.id)
+      if (isReferenced && (body.startAt !== target.startAt || body.endAt !== target.endAt)) {
+        return buildErrorRejection(config, 409, '该时段已被订单或批次引用，禁止修改起止时间', {
           reason: 'STATE_CHANGED',
-          currentState: `occupied=${target.occupied}`,
         })
       }
-      target.startAt = body.startAt
-      target.endAt = body.endAt
+      const overlapped = state.slots.find(
+        (s) =>
+          s.stallId === stallId &&
+          s.serviceDate === target.serviceDate &&
+          s.id !== target.id &&
+          intervalsOverlap(s.startAt, s.endAt, body.startAt!, body.endAt!),
+      )
+      if (overlapped) {
+        return buildErrorRejection(config, 409, '与同档口同日其他取餐时段重叠', {
+          reason: 'STATE_CHANGED',
+        })
+      }
+      target.startAt = body.startAt!
+      target.endAt = body.endAt!
       target.quota = body.quota
       target.remaining = Math.max(0, target.quota - target.occupied)
       target.enabled = body.enabled
@@ -1821,6 +2262,13 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
       const stallId = shiftsMatch[1]
       const auth = guardStallAccess(config, stallId)
       if (!auth.ok) return auth.rejection
+      if (!isPositiveBigIntId(stallId)) {
+        return buildErrorRejection(config, 400, '档口 ID 格式无效', { reason: 'INVALID_INPUT' })
+      }
+      const stall = state.stalls.find((s) => s.id === stallId)
+      if (!stall) {
+        return buildErrorRejection(config, 404, '档口不存在', { reason: 'NOT_FOUND' })
+      }
       const stationIds = new Set(
         state.stations.filter((s) => s.stallId === stallId).map((s) => s.id),
       )
@@ -1831,29 +2279,135 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
             reason: 'INVALID_INPUT',
           })
         }
-        return buildSuccessResponse(
-          config,
-          state.shifts.filter((sh) => stationIds.has(sh.stationId) && sh.serviceDate === serviceDate),
-        )
+        const list = state.shifts
+          .filter((sh) => stationIds.has(sh.stationId) && sh.serviceDate === serviceDate)
+          .sort((a, b) => a.startAt.localeCompare(b.startAt) || compareNumericId(a.id, b.id))
+        return buildSuccessResponse(config, list)
       }
       if (method === 'POST') {
-        const body = parseJsonBody<{
-          stationId: string
-          serviceDate: string
-          startAt: string
-          endAt: string
-        }>(config.data)
+        const rawBody = parseJsonBody<unknown>(config.data)
+        if (!hasOnlyAllowedKeys(rawBody, ['stationId', 'serviceDate', 'startAt', 'endAt'])) {
+          return buildErrorRejection(config, 400, '创建班次请求体包含未知字段或格式无效', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        const body = rawBody as Partial<ShiftCreate>
+        if (
+          !isPositiveBigIntId(body.stationId) ||
+          !isValidWholeMinuteRange(body.serviceDate, body.startAt, body.endAt)
+        ) {
+          return buildErrorRejection(
+            config,
+            400,
+            'stationId 与上海同日整分钟起止时间均为必填且开始须早于结束',
+            { reason: 'INVALID_INPUT' },
+          )
+        }
+        const station = state.stations.find(
+          (st) => st.id === body.stationId && st.stallId === stallId,
+        )
+        if (!station || !station.enabled) {
+          return buildErrorRejection(config, 400, '工位不属于当前档口或已停用，禁止创建班次', {
+            reason: 'INVALID_INPUT',
+          })
+        }
+        const overlapped = state.shifts.find(
+          (sh) =>
+            sh.stationId === body.stationId &&
+            sh.serviceDate === body.serviceDate &&
+            intervalsOverlap(sh.startAt, sh.endAt, body.startAt!, body.endAt!),
+        )
+        if (overlapped) {
+          return buildErrorRejection(config, 409, '与同工位同日已有班次重叠', {
+            reason: 'STATE_CHANGED',
+          })
+        }
         const created: Shift = {
           id: String(++state.idSeq),
           stationId: body.stationId,
-          serviceDate: body.serviceDate,
-          startAt: body.startAt,
-          endAt: body.endAt,
-          version: 1,
+          serviceDate: body.serviceDate!,
+          startAt: body.startAt!,
+          endAt: body.endAt!,
+          version: 0,
         }
         state.shifts.push(created)
         return buildSuccessResponse(config, created)
       }
+    }
+
+    const shiftUpdateMatch = path.match(/^\/staff\/stalls\/([^/]+)\/shifts\/([^/]+)$/)
+    if (method === 'PUT' && shiftUpdateMatch) {
+      const stallId = shiftUpdateMatch[1]
+      const shiftId = shiftUpdateMatch[2]
+      const auth = guardStallAccess(config, stallId)
+      if (!auth.ok) return auth.rejection
+      if (!isPositiveBigIntId(stallId) || !isPositiveBigIntId(shiftId)) {
+        return buildErrorRejection(config, 400, '档口或班次 ID 格式无效', { reason: 'INVALID_INPUT' })
+      }
+      const stallStationIds = new Set(
+        state.stations.filter((s) => s.stallId === stallId).map((s) => s.id),
+      )
+      const target = state.shifts.find(
+        (sh) => sh.id === shiftId && stallStationIds.has(sh.stationId),
+      )
+      if (!target) {
+        return buildErrorRejection(config, 404, '工位班次不存在', { reason: 'NOT_FOUND' })
+      }
+      const rawBody = parseJsonBody<unknown>(config.data)
+      if (!hasOnlyAllowedKeys(rawBody, ['startAt', 'endAt', 'version'])) {
+        return buildErrorRejection(config, 400, '更新班次不允许提交 stationId、serviceDate 或未知字段', {
+          reason: 'INVALID_INPUT',
+        })
+      }
+      const body = rawBody as Partial<ShiftUpdate>
+      if (
+        !isValidWholeMinuteRange(target.serviceDate, body.startAt, body.endAt) ||
+        !isNonNegativeInt(body.version)
+      ) {
+        return buildErrorRejection(
+          config,
+          400,
+          '班次起止须为同日整分钟区间且开始早于结束，version 须为非负整数',
+          { reason: 'INVALID_INPUT' },
+        )
+      }
+      // 版本冲突先于重叠/截断判定
+      if (body.version !== target.version) {
+        return buildErrorRejection(config, 409, '班次版本已更新，请刷新并重新确认', {
+          reason: 'VERSION_CONFLICT',
+        })
+      }
+      const overlapped = state.shifts.find(
+        (sh) =>
+          sh.stationId === target.stationId &&
+          sh.serviceDate === target.serviceDate &&
+          sh.id !== target.id &&
+          intervalsOverlap(sh.startAt, sh.endAt, body.startAt!, body.endAt!),
+      )
+      if (overlapped) {
+        return buildErrorRejection(config, 409, '修改后的班次与同工位同日其他班次重叠', {
+          reason: 'STATE_CHANGED',
+        })
+      }
+      // 不得截断任何落在原班次内的非 CLOSED 批次
+      const truncatedBatch = state.batches.find(
+        (b) =>
+          b.stationId === target.stationId &&
+          b.state !== 'CLOSED' &&
+          b.planStart.slice(0, 10) === target.serviceDate &&
+          b.planStart >= target.startAt &&
+          b.planEnd <= target.endAt &&
+          (b.planStart < body.startAt! || b.planEnd > body.endAt!),
+      )
+      if (truncatedBatch) {
+        return buildErrorRejection(config, 409, '新班次范围会截断已有制作计划批次，禁止收缩', {
+          reason: 'STATE_CHANGED',
+        })
+      }
+      target.startAt = body.startAt!
+      target.endAt = body.endAt!
+      target.version += 1
+      return buildSuccessResponse(config, target)
     }
 
     if (method === 'GET' && path === '/admin/payment-exceptions') {
@@ -2020,7 +2574,7 @@ export function createContractMockAdapter(options?: ContractMockOptions): {
   return {
     adapter,
     reset: () => {
-      state = createInitialState()
+      state = createInitialState(getNowMs())
     },
     invalidateSessionForAccount: (accountId: string) => {
       state.sessionRevisions[accountId] = (state.sessionRevisions[accountId] ?? 0) + 1

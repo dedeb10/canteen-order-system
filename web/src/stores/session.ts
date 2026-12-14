@@ -13,8 +13,19 @@ export const useSessionStore = defineStore('session', () => {
   const sessionNotice = ref('')
   const logoutError = ref('')
   const lastForbiddenMessage = ref('')
+  /** 每次登录身份变更或退出时递增，供订单/未决命令视图即时隔离上一账号数据 */
+  const accountRevision = ref(0)
 
   let inflightMe: Promise<Account | null> | null = null
+
+  function applyAccount(next: Account | null) {
+    const prevId = account.value?.id ?? null
+    const nextId = next?.id ?? null
+    account.value = next
+    if (prevId !== nextId) {
+      accountRevision.value += 1
+    }
+  }
 
   const isAuthenticated = computed(() => Boolean(account.value))
   const role = computed<Role | null>(() => account.value?.role ?? null)
@@ -29,13 +40,13 @@ export const useSessionStore = defineStore('session', () => {
     inflightMe = authApi
       .me({ silent: true })
       .then((res) => {
-        account.value = res
+        applyAccount(res)
         return res
       })
       .catch((err) => {
         // 仅在服务端明确返回 401（会话失效/未登录）时清理本地登录状态
         if (err instanceof ApiError && err.httpStatus === 401) {
-          account.value = null
+          applyAccount(null)
         }
         return account.value
       })
@@ -59,7 +70,7 @@ export const useSessionStore = defineStore('session', () => {
     try {
       // 原样透传账号与密码，不擅自 trim 或改写用户输入
       const res = await authApi.login(loginName, password)
-      account.value = res
+      applyAccount(res)
       initialized.value = true
       sessionNotice.value = ''
       logoutError.value = ''
@@ -80,7 +91,7 @@ export const useSessionStore = defineStore('session', () => {
     logoutError.value = ''
     try {
       await authApi.logout()
-      account.value = null
+      applyAccount(null)
       initialized.value = true
       sessionNotice.value = ''
       lastForbiddenMessage.value = ''
@@ -89,11 +100,11 @@ export const useSessionStore = defineStore('session', () => {
       // 退出失败时通过 /auth/me 核实服务端 Session 真实状态，绝不将 403 误判为已退出
       try {
         const liveAccount = await authApi.me({ silent: true })
-        account.value = liveAccount
+        applyAccount(liveAccount)
         initialized.value = true
       } catch (meErr) {
         if (meErr instanceof ApiError && meErr.httpStatus === 401) {
-          account.value = null
+          applyAccount(null)
           initialized.value = true
           sessionNotice.value = '当前登录状态已失效，请重新登录'
           lastForbiddenMessage.value = ''
@@ -115,7 +126,7 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   function handleSessionExpired(message?: string): void {
-    account.value = null
+    applyAccount(null)
     initialized.value = true
     logoutError.value = ''
     sessionNotice.value = message || '当前登录状态已失效，请重新登录'
@@ -159,6 +170,7 @@ export const useSessionStore = defineStore('session', () => {
 
   return {
     account,
+    accountRevision,
     initialized,
     loading,
     sessionNotice,

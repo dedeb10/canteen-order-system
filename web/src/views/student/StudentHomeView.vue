@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { isM1MockEnabled, publicApi } from '@/api/client'
-import { useCartStore } from '@/stores/cart'
+import { useCartStore, type CartSwitchConflict } from '@/stores/cart'
 import type { Canteen, MenuItem, Stall } from '@/types/api'
 import {
   DEFAULT_SERVICE_DATE,
@@ -30,6 +30,11 @@ const selectedStallId = ref('')
 const loading = ref(false)
 const loadError = ref('')
 const toastText = ref('')
+const pendingSwitch = ref<{
+  item: MenuItem
+  stall: Stall
+  conflict: CartSwitchConflict
+} | null>(null)
 
 let toastTimer: number | null = null
 let searchTimer: number | null = null
@@ -167,6 +172,9 @@ async function bootstrapData() {
     canteens.value = await publicApi.listCanteens()
     if (canteens.value.length > 0) {
       const preferredStall = cart.currentStall
+      if (cart.items.length > 0 && cart.serviceDate) {
+        serviceDate.value = cart.serviceDate
+      }
       if (preferredStall && canteens.value.some((c) => c.id === preferredStall.canteenId)) {
         selectedCanteenId.value = preferredStall.canteenId
         await loadStalls(preferredStall.canteenId, preferredStall.id)
@@ -224,12 +232,29 @@ function handleSearchTrigger() {
 
 function handleAddToCart(item: MenuItem) {
   if (!currentStall.value || isItemUnavailable(item)) return
+  const conflict = cart.getSwitchConflict(item, currentStall.value)
+  if (conflict) {
+    pendingSwitch.value = { item, stall: currentStall.value, conflict }
+    return
+  }
   const res = cart.addItem(item, currentStall.value, 1)
-  if (res === 'switched_stall') {
-    notify(`已切换至「${currentStall.value.name}」并加入购物车`)
-  } else if (res === 'limit') {
+  if (res === 'limit') {
     notify('已达到当日可售上限')
   }
+}
+
+function confirmCartSwitch() {
+  if (!pendingSwitch.value) return
+  const { item, stall } = pendingSwitch.value
+  const res = cart.addItem(item, stall, 1, { replaceOnConflict: true })
+  pendingSwitch.value = null
+  if (res === 'replaced' || res === 'added') {
+    notify(`已切换至「${stall.name}（${item.serviceDate}）」并加入购物车`)
+  }
+}
+
+function cancelCartSwitch() {
+  pendingSwitch.value = null
 }
 
 function handleDecrement(item: MenuItem) {
@@ -258,7 +283,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="student-home">
+  <section class="student-home" :class="{ 'has-floating-cart': cart.totalCount > 0 }">
     <!-- 顶部食堂切换与搜索 -->
     <div class="top-panel">
       <div class="canteen-tabs" role="tablist" aria-label="选择食堂">
@@ -465,6 +490,30 @@ onBeforeUnmount(() => {
     <!-- 轻量提示条 -->
     <div v-if="toastText" class="mini-toast">{{ toastText }}</div>
 
+    <!-- 跨档口 / 跨供餐日换车确认弹层 -->
+    <div v-if="pendingSwitch" class="switch-modal-mask" role="dialog" aria-modal="true">
+      <div class="switch-modal-card">
+        <div class="switch-modal-title">切换购物车确认</div>
+        <p class="switch-modal-desc">
+          当前购物车已选
+          <strong>{{ pendingSwitch.conflict.currentStallName }}</strong>（{{
+            pendingSwitch.conflict.currentDate
+          }}）的餐品。每笔预约单仅限同一档口与同一供餐日，加入
+          <strong>{{ pendingSwitch.conflict.targetStallName }}</strong>（{{
+            pendingSwitch.conflict.targetDate
+          }}）将清空原购物车，是否继续？
+        </p>
+        <div class="switch-modal-actions">
+          <button type="button" class="switch-cancel-btn" @click="cancelCartSwitch">
+            保留原购物车
+          </button>
+          <button type="button" class="switch-confirm-btn" @click="confirmCartSwitch">
+            确认切换并加购
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 悬浮迷你购物车条 -->
     <div v-if="cart.totalCount > 0" class="floating-cart-wrap">
       <div class="floating-cart" @click="router.push('/student/cart')">
@@ -475,7 +524,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="fc-price-block">
             <div class="fc-total tabular-nums">{{ formatFenToYuan(cart.totalFen) }}</div>
-            <div class="fc-stall">{{ cart.currentStall?.name }} · 到窗自提</div>
+            <div class="fc-stall">
+              {{ cart.currentStall?.name }} · {{ cart.serviceDate }}
+            </div>
           </div>
         </div>
         <button
@@ -495,6 +546,72 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding-bottom: 16px;
+}
+
+.student-home.has-floating-cart {
+  padding-bottom: 84px;
+}
+
+.switch-modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(31, 25, 22, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  z-index: 60;
+}
+
+.switch-modal-card {
+  width: 100%;
+  max-width: 340px;
+  background: #ffffff;
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: 0 14px 36px rgba(31, 25, 22, 0.22);
+}
+
+.switch-modal-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #1f1916;
+  margin-bottom: 8px;
+}
+
+.switch-modal-desc {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #5c524b;
+}
+
+.switch-modal-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.switch-cancel-btn,
+.switch-confirm-btn {
+  flex: 1;
+  height: 38px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.switch-cancel-btn {
+  border: 1px solid #e6ded3;
+  background: #faf7f2;
+  color: #4b423b;
+}
+
+.switch-confirm-btn {
+  border: none;
+  background: #e85d26;
+  color: #ffffff;
 }
 
 .top-panel {

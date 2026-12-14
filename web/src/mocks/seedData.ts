@@ -2,6 +2,7 @@ import type {
   AdminAccount,
   Batch,
   Canteen,
+  DemoOrder,
   Dish,
   MenuItem,
   Order,
@@ -11,7 +12,7 @@ import type {
   Stall,
   Station,
 } from '@/types/api'
-import { DEFAULT_SERVICE_DATE } from '@/utils/format'
+import { DEFAULT_SERVICE_DATE, formatShanghaiEventIso } from '@/utils/format'
 
 export const SERVICE_DATE = DEFAULT_SERVICE_DATE
 
@@ -474,7 +475,7 @@ export const SEED_SLOTS: Slot[] = [
   },
 ]
 
-export function createSeedOrders(): Order[] {
+export function createSeedOrders(): DemoOrder[] {
   return [
     {
       id: '9001',
@@ -778,6 +779,146 @@ export function createSeedOrders(): Order[] {
         { id: 'pay-9009', orderId: '9009', channel: 'WECHAT', amountFen: 1200, state: 'SUCCEEDED' },
       ],
       refunds: [],
+    },
+  ]
+}
+
+/**
+ * M2 正式学生订单种子数据（严格对齐 openapi-m2-release.json Order schema，按 studentId 隔离）
+ */
+export function createSeedM2StudentOrders(
+  nowMs = Date.now(),
+): Array<{ studentId: string; order: Order }> {
+  const createdRecent = formatShanghaiEventIso(nowMs - 20_000)
+  const holdFuture = formatShanghaiEventIso(nowMs + 260_000)
+  const createdOther = formatShanghaiEventIso(nowMs - 10_000)
+  const holdOther = formatShanghaiEventIso(nowMs + 280_000)
+
+  return [
+    {
+      studentId: '1001',
+      order: {
+        id: '10001',
+        orderNo: 'CO202612071001',
+        stallId: '7',
+        stallName: '川湘小炒档',
+        pickupLocation: '一食堂二楼 7 号窗',
+        slot: { ...SEED_SLOTS[0] },
+        items: [
+          {
+            id: '10101',
+            menuItemId: '81',
+            variantId: '61',
+            name: '原味蛋炒饭',
+            specLabel: '标准份',
+            unitPriceFen: 1200,
+            quantity: 2,
+            lineAmountFen: 2400,
+          },
+        ],
+        totalFen: 2400,
+        state: 'PENDING_PAYMENT',
+        version: 0,
+        createdAt: createdRecent,
+        holdUntil: holdFuture,
+      },
+    },
+    {
+      studentId: '1001',
+      order: {
+        id: '10002',
+        orderNo: 'CO202612071002',
+        stallId: '7',
+        stallName: '川湘小炒档',
+        pickupLocation: '一食堂二楼 7 号窗',
+        slot: { ...SEED_SLOTS[1] },
+        items: [
+          {
+            id: '10102',
+            menuItemId: '81',
+            variantId: '61',
+            name: '原味蛋炒饭',
+            specLabel: '标准份',
+            unitPriceFen: 1200,
+            quantity: 1,
+            lineAmountFen: 1200,
+          },
+          {
+            id: '10103',
+            menuItemId: '82',
+            variantId: '62',
+            name: '番茄鸡蛋汤',
+            specLabel: '常规碗',
+            unitPriceFen: 500,
+            quantity: 1,
+            lineAmountFen: 500,
+          },
+        ],
+        totalFen: 1700,
+        state: 'PREPARING',
+        version: 2,
+        createdAt: `${SERVICE_DATE}T11:36:00+08:00`,
+        holdUntil: `${SERVICE_DATE}T11:41:00+08:00`,
+        startedAt: `${SERVICE_DATE}T11:51:10+08:00`,
+      },
+    },
+    {
+      studentId: '1001',
+      order: {
+        id: '10003',
+        orderNo: 'CO202612071003',
+        stallId: '8',
+        stallName: '广式烧腊档',
+        pickupLocation: '一食堂二楼 8 号窗',
+        slot: { ...SEED_SLOTS[4] },
+        items: [
+          {
+            id: '10104',
+            menuItemId: '85',
+            variantId: '65',
+            name: '蜜汁叉烧饭',
+            specLabel: '单拼标准',
+            unitPriceFen: 1800,
+            quantity: 1,
+            lineAmountFen: 1800,
+          },
+        ],
+        totalFen: 1800,
+        state: 'CANCELLED',
+        version: 1,
+        createdAt: `${SERVICE_DATE}T11:20:00+08:00`,
+        holdUntil: `${SERVICE_DATE}T11:25:00+08:00`,
+        cancelledAt: `${SERVICE_DATE}T11:25:00+08:00`,
+        cancelReason: 'EXPIRED',
+      },
+    },
+    {
+      studentId: '1002',
+      order: {
+        id: '10004',
+        orderNo: 'CO202612071004',
+        stallId: '7',
+        stallName: '川湘小炒档',
+        pickupLocation: '一食堂二楼 7 号窗',
+        slot: { ...SEED_SLOTS[0] },
+        items: [
+          {
+            id: '10105',
+            menuItemId: '82',
+            variantId: '62',
+            name: '番茄鸡蛋汤',
+            specLabel: '常规碗',
+            unitPriceFen: 500,
+            quantity: 1,
+            lineAmountFen: 500,
+          },
+        ],
+        totalFen: 500,
+        state: 'PENDING_PAYMENT',
+        version: 0,
+        createdAt: createdOther,
+        holdUntil: holdOther,
+      },
     },
   ]
 }

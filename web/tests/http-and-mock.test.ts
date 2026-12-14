@@ -13,8 +13,16 @@ import type { AdminAccount, PageResult } from '@/types/api'
 import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 const OTHER_DATE = '2026-12-08'
+const SLOT_31_START = `${DEFAULT_SERVICE_DATE}T12:00:00+08:00`
+const SLOT_31_END = `${DEFAULT_SERVICE_DATE}T12:15:00+08:00`
+const SLOT_32_START = `${DEFAULT_SERVICE_DATE}T12:15:00+08:00`
+const SLOT_32_END = `${DEFAULT_SERVICE_DATE}T12:30:00+08:00`
+const SLOT_33_START = `${DEFAULT_SERVICE_DATE}T12:30:00+08:00`
+const SLOT_33_END = `${DEFAULT_SERVICE_DATE}T12:45:00+08:00`
+const SLOT_34_START = `${DEFAULT_SERVICE_DATE}T12:45:00+08:00`
+const SLOT_34_END = `${DEFAULT_SERVICE_DATE}T13:00:00+08:00`
 
-describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
+describe('HTTP interceptor & OpenAPI M2 contract mock', () => {
   beforeEach(() => {
     resetMockState()
   })
@@ -75,7 +83,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     const offers = await studentApi.slotOffers({
       stallId: '7',
       serviceDate: DEFAULT_SERVICE_DATE,
-      items: [{ menuItemId: '81', quantity: 2 }],
+      items: [{ menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 }],
     })
 
     expect(getCsrfTokenCache()).toBeTruthy()
@@ -93,6 +101,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       {
         stallId: '7',
         slotId: '31',
+        expectedSlotStartAt: SLOT_31_START,
+        expectedSlotEndAt: SLOT_31_END,
         items: [{ menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 }],
       },
       'idemp-sample-001',
@@ -104,13 +114,17 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(Number.isInteger(order.totalFen)).toBe(true)
     expect(order.items[0].lineAmountFen).toBe(2400)
     expect(order.state).toBe('PENDING_PAYMENT')
-    expect(Array.isArray(order.payments)).toBe(true)
-    expect(Array.isArray(order.refunds)).toBe(true)
+    expect(order.version).toBe(0)
+    expect(order.holdUntil).toBeTruthy()
+    expect('payments' in order).toBe(false)
+    expect('refunds' in order).toBe(false)
 
     const retry = await studentApi.createOrder(
       {
         stallId: '7',
         slotId: '31',
+        expectedSlotStartAt: SLOT_31_START,
+        expectedSlotEndAt: SLOT_31_END,
         items: [{ menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 }],
       },
       'idemp-sample-001',
@@ -125,20 +139,37 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     expect(menuToday.length).toBeGreaterThan(0)
     expect(menuOther).toEqual([])
 
+    // 在 OTHER_DATE 上架一道菜单项用于试算空时段返回 []，同时验证跨日旧菜单项被 400 拒绝
+    await authApi.login('staff01', '123456')
+    const otherDateItem = await adminApi.createMenuItem('7', {
+      serviceDate: OTHER_DATE,
+      variantId: '61',
+      unitPriceFen: 1200,
+      quota: 20,
+      onSale: true,
+    })
+
     await authApi.login('student01', '123456')
     const offersToday = await studentApi.slotOffers({
       stallId: '7',
       serviceDate: DEFAULT_SERVICE_DATE,
-      items: [{ menuItemId: '81', quantity: 2 }],
+      items: [{ menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 }],
     })
     const offersOther = await studentApi.slotOffers({
       stallId: '7',
       serviceDate: OTHER_DATE,
-      items: [{ menuItemId: '81', quantity: 2 }],
+      items: [{ menuItemId: otherDateItem.id, quantity: 2, expectedUnitPriceFen: 1200 }],
     })
     expect(offersToday.length).toBeGreaterThan(0)
     expect(offersToday.every((o) => o.slot.serviceDate === DEFAULT_SERVICE_DATE)).toBe(true)
     expect(offersOther).toEqual([])
+    await expect(
+      studentApi.slotOffers({
+        stallId: '7',
+        serviceDate: OTHER_DATE,
+        items: [{ menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 }],
+      }),
+    ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
 
     await authApi.login('admin01', '123456')
     const boardToday = await kitchenApi.getBoard('7', DEFAULT_SERVICE_DATE)
@@ -170,7 +201,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       netReceivedFen: 0,
     })
 
-    expect(await adminApi.listMenuItems('7', OTHER_DATE)).toEqual([])
+    expect((await adminApi.listMenuItems('7', OTHER_DATE)).length).toBe(1)
+    expect(await adminApi.listMenuItems('8', OTHER_DATE)).toEqual([])
     expect(await adminApi.listSlots('7', OTHER_DATE)).toEqual([])
     expect(await adminApi.listShifts('7', OTHER_DATE)).toEqual([])
     const staffOrdersOther = await adminApi.listOrders('7', { serviceDate: OTHER_DATE })
@@ -188,6 +220,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '81', quantity: 1.001, expectedUnitPriceFen: 1200 }],
         },
         'idemp-float-qty',
@@ -199,6 +233,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '81', quantity: 0, expectedUnitPriceFen: 1200 }],
         },
         'idemp-zero-qty',
@@ -210,6 +246,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '81', quantity: -2, expectedUnitPriceFen: 1200 }],
         },
         'idemp-neg-qty',
@@ -220,7 +258,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       studentApi.slotOffers({
         stallId: '7',
         serviceDate: DEFAULT_SERVICE_DATE,
-        items: [{ menuItemId: '81', quantity: 1.5 }],
+        items: [{ menuItemId: '81', quantity: 1.5, expectedUnitPriceFen: 1200 }],
       }),
     ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
 
@@ -236,22 +274,27 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     await authApi.login('student01', '123456')
     const beforeOrders = await studentApi.myOrders()
 
+    // 对齐 M2 契约：时段不属于所选档口返回 404 NOT_FOUND
     await expect(
       studentApi.createOrder(
         {
           stallId: '8',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '85', quantity: 1, expectedUnitPriceFen: 1800 }],
         },
         'idemp-cross-stall-slot',
       ),
-    ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
+    ).rejects.toMatchObject({ httpStatus: 404, reason: 'NOT_FOUND' })
 
     await expect(
       studentApi.createOrder(
         {
           stallId: '7',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '85', quantity: 1, expectedUnitPriceFen: 1800 }],
         },
         'idemp-cross-stall-item',
@@ -262,7 +305,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       studentApi.slotOffers({
         stallId: '8',
         serviceDate: DEFAULT_SERVICE_DATE,
-        items: [{ menuItemId: '81', quantity: 1 }],
+        items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
       }),
     ).rejects.toMatchObject({ httpStatus: 400, reason: 'INVALID_INPUT' })
 
@@ -281,6 +324,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: tomorrowSlot.id,
+          expectedSlotStartAt: tomorrowSlot.startAt,
+          expectedSlotEndAt: tomorrowSlot.endAt,
           items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
         },
         'idemp-cross-date',
@@ -366,22 +411,59 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '34',
+          expectedSlotStartAt: SLOT_34_START,
+          expectedSlotEndAt: SLOT_34_END,
           items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
         },
         'idemp-slot-full',
       ),
     ).rejects.toMatchObject({ httpStatus: 409, reason: 'SLOT_FULL' })
 
+    // 在售但 availableQty=0 的菜品按 M2 契约返回 409 MENU_SHORTAGE（含 menuItemId / availableQty）
     await expect(
       studentApi.createOrder(
         {
           stallId: '7',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '83', quantity: 1, expectedUnitPriceFen: 1500 }],
         },
         'idemp-sold-out',
       ),
-    ).rejects.toMatchObject({ httpStatus: 409, reason: 'MENU_UNAVAILABLE' })
+    ).rejects.toMatchObject({
+      httpStatus: 409,
+      reason: 'MENU_SHORTAGE',
+      menuItemId: '83',
+      availableQty: 0,
+    })
+
+    // 停售菜品按 M2 契约返回 409 MENU_UNAVAILABLE（含 menuItemId）
+    await authApi.login('staff01', '123456')
+    const item82 = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find((m) => m.id === '82')!
+    await adminApi.updateMenuItem('7', '82', {
+      unitPriceFen: item82.unitPriceFen,
+      quota: item82.quota,
+      onSale: false,
+      version: item82.version,
+    })
+    await authApi.login('student01', '123456')
+    await expect(
+      studentApi.createOrder(
+        {
+          stallId: '7',
+          slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
+          items: [{ menuItemId: '82', quantity: 1, expectedUnitPriceFen: 500 }],
+        },
+        'idemp-off-sale',
+      ),
+    ).rejects.toMatchObject({
+      httpStatus: 409,
+      reason: 'MENU_UNAVAILABLE',
+      menuItemId: '82',
+    })
   })
 
   it('supports student payment launch into KDS board and self-cancel before start', async () => {
@@ -391,6 +473,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       {
         stallId: '7',
         slotId: '31',
+        expectedSlotStartAt: SLOT_31_START,
+        expectedSlotEndAt: SLOT_31_END,
         items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
       },
       'idemp-pay-flow',
@@ -409,7 +493,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
     const updated = await studentApi.getMyOrder(order.id)
     const cancelled = await studentApi.cancelMyOrder(updated.id, updated.version, 'idemp-cancel-01')
     expect(cancelled.state).toBe('CANCELLED')
-    expect(cancelled.refunds.length).toBe(1)
+    expect(cancelled.cancelReason).toBe('USER')
+    expect(cancelled.cancelledAt).toBeTruthy()
   })
 
   it('rejects duplicate menuItemId with 400 INVALID_INPUT', async () => {
@@ -419,8 +504,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         stallId: '7',
         serviceDate: DEFAULT_SERVICE_DATE,
         items: [
-          { menuItemId: '81', quantity: 1 },
-          { menuItemId: '81', quantity: 1 },
+          { menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 },
+          { menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 },
         ],
       }),
     ).rejects.toMatchObject({
@@ -436,6 +521,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '33',
+          expectedSlotStartAt: SLOT_33_START,
+          expectedSlotEndAt: SLOT_33_END,
           items: [{ menuItemId: '81', quantity: 2, expectedUnitPriceFen: 1200 }],
         },
         'idemp-no-plan',
@@ -446,7 +533,7 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
       const apiErr = err as ApiError
       expect(apiErr.httpStatus).toBe(409)
       expect(apiErr.reason).toBe('NO_PLAN')
-      expect(apiErr.alternativeSlotIds).toEqual(['32'])
+      expect(apiErr.alternativeSlotIds).toEqual(['31', '32'])
     }
   })
 
@@ -457,16 +544,26 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '31',
+          expectedSlotStartAt: SLOT_31_START,
+          expectedSlotEndAt: SLOT_31_END,
           items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1100 }],
         },
         'idemp-price-diff',
       ),
-    ).rejects.toMatchObject({ httpStatus: 409, reason: 'PRICE_CHANGED' })
+    ).rejects.toMatchObject({
+      httpStatus: 409,
+      reason: 'PRICE_CHANGED',
+      menuItemId: '81',
+      expectedUnitPriceFen: 1100,
+      currentUnitPriceFen: 1200,
+    })
 
     await studentApi.createOrder(
       {
         stallId: '7',
         slotId: '31',
+        expectedSlotStartAt: SLOT_31_START,
+        expectedSlotEndAt: SLOT_31_END,
         items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
       },
       'idemp-reuse',
@@ -477,6 +574,8 @@ describe('HTTP interceptor & OpenAPI v0.2.0 contract mock', () => {
         {
           stallId: '7',
           slotId: '32',
+          expectedSlotStartAt: SLOT_32_START,
+          expectedSlotEndAt: SLOT_32_END,
           items: [{ menuItemId: '81', quantity: 1, expectedUnitPriceFen: 1200 }],
         },
         'idemp-reuse',

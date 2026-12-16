@@ -9,11 +9,15 @@ import type { ApiEnvelope, ApiErrorData, ErrorReason } from '@/types/api'
 
 /**
  * 统一业务与网络异常类型
- * 对应 openapi-v0.2.0.json 的 Error schema（code=0, msg, data.reason）
+ * 对应 openapi-m2-release.json 的 Error 及 M2 全部结构化 409/503 错误变体
  */
 export class ApiError extends Error {
   readonly httpStatus: number
   readonly reason: ErrorReason | 'NETWORK_ERROR'
+  readonly menuItemId?: string
+  readonly expectedUnitPriceFen?: number
+  readonly currentUnitPriceFen?: number
+  readonly availableQty?: number
   readonly alternativeSlotIds?: string[]
   readonly currentState?: string
 
@@ -21,6 +25,10 @@ export class ApiError extends Error {
     message: string
     httpStatus: number
     reason: ErrorReason | 'NETWORK_ERROR'
+    menuItemId?: string
+    expectedUnitPriceFen?: number
+    currentUnitPriceFen?: number
+    availableQty?: number
     alternativeSlotIds?: string[]
     currentState?: string
   }) {
@@ -28,6 +36,10 @@ export class ApiError extends Error {
     this.name = 'ApiError'
     this.httpStatus = options.httpStatus
     this.reason = options.reason
+    this.menuItemId = options.menuItemId
+    this.expectedUnitPriceFen = options.expectedUnitPriceFen
+    this.currentUnitPriceFen = options.currentUnitPriceFen
+    this.availableQty = options.availableQty
     this.alternativeSlotIds = options.alternativeSlotIds
     this.currentState = options.currentState
   }
@@ -156,6 +168,10 @@ export function createHttpClient(options?: {
           message: payload.msg || '业务处理失败',
           httpStatus: response.status,
           reason: errData.reason || 'INVALID_INPUT',
+          menuItemId: errData.menuItemId,
+          expectedUnitPriceFen: errData.expectedUnitPriceFen,
+          currentUnitPriceFen: errData.currentUnitPriceFen,
+          availableQty: errData.availableQty,
           alternativeSlotIds: errData.alternativeSlotIds,
           currentState: errData.currentState,
         })
@@ -184,12 +200,18 @@ export function createHttpClient(options?: {
               ? 'SCOPE_DENIED'
               : status === 404
                 ? 'NOT_FOUND'
-                : 'NETWORK_ERROR')
+                : status === 503
+                  ? 'RESOURCE_BUSY'
+                  : 'NETWORK_ERROR')
 
         const apiErr = new ApiError({
           message: body?.msg || axiosErr.message || '网络请求失败',
           httpStatus: status,
           reason,
+          menuItemId: body?.data?.menuItemId,
+          expectedUnitPriceFen: body?.data?.expectedUnitPriceFen,
+          currentUnitPriceFen: body?.data?.currentUnitPriceFen,
+          availableQty: body?.data?.availableQty,
           alternativeSlotIds: body?.data?.alternativeSlotIds,
           currentState: body?.data?.currentState,
         })

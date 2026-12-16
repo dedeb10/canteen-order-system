@@ -28,7 +28,7 @@ const session = useSessionStore()
           <div class="stall-title">{{ cart.currentStall?.name }}</div>
           <div class="stall-loc">
             <van-icon name="location-o" size="12" />
-            <span>{{ cart.currentStall?.pickupLocation }} · 到窗自提</span>
+            <span>{{ cart.currentStall?.pickupLocation }} · 供餐日 {{ cart.serviceDate }}</span>
           </div>
         </div>
         <button type="button" class="clear-btn" @click="cart.clear()">清空</button>
@@ -69,16 +69,23 @@ const session = useSessionStore()
               <van-stepper
                 :model-value="entry.quantity"
                 :min="1"
-                :max="Math.max(1, entry.menuItem.availableQty)"
+                :max="Math.max(entry.quantity, entry.menuItem.availableQty, 1)"
                 button-size="24"
                 @update:model-value="(val) => cart.updateQuantity(entry.menuItem.id, Number(val))"
               />
+            </div>
+            <div v-if="entry.quantity > entry.menuItem.availableQty" class="shortage-hint">
+              当前仅余 {{ entry.menuItem.availableQty }} 份，请手动调减数量或移除
             </div>
           </div>
         </article>
       </div>
 
       <div class="summary-card">
+        <div class="summary-row">
+          <span>预约供餐日</span>
+          <strong class="tabular-nums">{{ cart.serviceDate }}</strong>
+        </div>
         <div class="summary-row">
           <span>餐品总份数</span>
           <strong class="tabular-nums">{{ cart.totalCount }} 份</strong>
@@ -119,10 +126,17 @@ const session = useSessionStore()
 
 <style scoped>
 .cart-page {
-  padding: 12px;
+  padding: 12px 12px 132px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.shortage-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #dc2626;
 }
 
 .empty-card {

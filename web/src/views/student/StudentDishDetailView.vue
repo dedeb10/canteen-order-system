@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { isM1MockEnabled, publicApi } from '@/api/client'
-import { useCartStore } from '@/stores/cart'
+import { useCartStore, type CartSwitchConflict } from '@/stores/cart'
 import type { MenuItem, Stall } from '@/types/api'
 import { formatFenToYuan, getDefaultServiceDate } from '@/utils/format'
 
@@ -17,6 +17,7 @@ const quantity = ref(1)
 const loading = ref(false)
 const loadError = ref('')
 const addedHint = ref('')
+const pendingSwitch = ref<CartSwitchConflict | null>(null)
 
 const isOffSale = computed(() => Boolean(item.value && !item.value.onSale))
 const isSoldOut = computed(() => Boolean(item.value && item.value.onSale && item.value.availableQty <= 0))
@@ -72,11 +73,23 @@ function switchSpec(specItem: MenuItem) {
 
 function handleAddToCart() {
   if (!item.value || !stall.value || isUnavailable.value) return
-  const res = cart.addItem(item.value, stall.value, quantity.value)
-  addedHint.value =
-    res === 'switched_stall'
-      ? `已切换至「${stall.value.name}」并加入 ${quantity.value} 份`
-      : `已将 ${quantity.value} 份「${item.value.name}」加入购物车`
+  const conflict = cart.getSwitchConflict(item.value, stall.value)
+  if (conflict) {
+    pendingSwitch.value = conflict
+    return
+  }
+  cart.addItem(item.value, stall.value, quantity.value)
+  addedHint.value = `已将 ${quantity.value} 份「${item.value.name}」加入购物车`
+  window.setTimeout(() => {
+    addedHint.value = ''
+  }, 2200)
+}
+
+function confirmSwitchAndAdd() {
+  if (!item.value || !stall.value) return
+  cart.addItem(item.value, stall.value, quantity.value, { replaceOnConflict: true })
+  pendingSwitch.value = null
+  addedHint.value = `已切换至「${stall.value.name}（${item.value.serviceDate}）」并加入 ${quantity.value} 份`
   window.setTimeout(() => {
     addedHint.value = ''
   }, 2200)
@@ -200,6 +213,27 @@ onMounted(() => {
 
       <div v-if="addedHint" class="added-banner">{{ addedHint }}</div>
 
+      <div v-if="pendingSwitch" class="switch-modal-mask" role="dialog" aria-modal="true">
+        <div class="switch-modal-card">
+          <div class="switch-modal-title">切换购物车确认</div>
+          <p class="switch-modal-desc">
+            当前购物车已选 <strong>{{ pendingSwitch.currentStallName }}</strong>（{{
+              pendingSwitch.currentDate
+            }}）的餐品。切换为 <strong>{{ pendingSwitch.targetStallName }}</strong>（{{
+              pendingSwitch.targetDate
+            }}）将清空原购物车，是否继续？
+          </p>
+          <div class="switch-modal-actions">
+            <button type="button" class="switch-cancel-btn" @click="pendingSwitch = null">
+              保留原购物车
+            </button>
+            <button type="button" class="switch-confirm-btn" @click="confirmSwitchAndAdd">
+              确认切换并加购
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- 底部固定操作条 -->
       <div class="detail-action-bar">
         <button type="button" class="cart-icon-btn" @click="router.push('/student/cart')">
@@ -229,7 +263,68 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-bottom: 16px;
+  padding-bottom: 84px;
+}
+
+.switch-modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(31, 25, 22, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  z-index: 60;
+}
+
+.switch-modal-card {
+  width: 100%;
+  max-width: 340px;
+  background: #ffffff;
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: 0 14px 36px rgba(31, 25, 22, 0.22);
+}
+
+.switch-modal-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #1f1916;
+  margin-bottom: 8px;
+}
+
+.switch-modal-desc {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #5c524b;
+}
+
+.switch-modal-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.switch-cancel-btn,
+.switch-confirm-btn {
+  flex: 1;
+  height: 38px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.switch-cancel-btn {
+  border: 1px solid #e6ded3;
+  background: #faf7f2;
+  color: #4b423b;
+}
+
+.switch-confirm-btn {
+  border: none;
+  background: #e85d26;
+  color: #ffffff;
 }
 
 .loading-box {

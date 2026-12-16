@@ -1,20 +1,21 @@
 /**
  * 共享 API 契约类型定义
- * 严格对齐 docs/api/openapi-v0.2.0.json：
- * - 所有资源 ID 统一为 string
- * - 金额全链路统一为整数“分”（number / integer），禁止在请求或状态中使用浮点元
- * - 业务时区 Asia/Shanghai，事件时间带偏移 ISO-8601，供餐日 YYYY-MM-DD
+ * 严格对齐 M2 Release Contract（docs/api/openapi-m2-release.json, 0.4.0-m2，继承 M1 0.3.0-m1）：
+ * - 所有资源 ID 统一为十进制正 BIGINT 字符串（禁止前导零）
+ * - 金额全链路统一为整数“分”（0..9007199254740991），禁止在请求或状态中使用浮点元
+ * - 业务时区 Asia/Shanghai，事件时间带 +08:00 偏移，供餐日 YYYY-MM-DD，时段/班次为同日整分钟
  */
 
 export type Role = 'STUDENT' | 'STAFF' | 'ADMIN'
 
-export type OrderState =
-  | 'PENDING_PAYMENT'
-  | 'PENDING_PREP'
-  | 'PREPARING'
-  | 'READY'
-  | 'PICKED_UP'
-  | 'CANCELLED'
+/** M2 正式订单状态（不含 M3/M4 履约态） */
+export type M2OrderState = 'PENDING_PAYMENT' | 'PENDING_PREP' | 'PREPARING' | 'CANCELLED'
+
+/** M2 订单取消原因（仅 state=CANCELLED 时返回） */
+export type CancelReason = 'USER' | 'EXPIRED'
+
+/** 全周期订单状态（包含 M3/M4 演示用 READY/PICKED_UP） */
+export type OrderState = M2OrderState | 'READY' | 'PICKED_UP'
 
 export type BatchState = 'PLANNED' | 'STARTED' | 'CLOSED'
 
@@ -34,12 +35,16 @@ export type ErrorReason =
   | 'SCOPE_DENIED'
   | 'NOT_FOUND'
   | 'MENU_UNAVAILABLE'
+  | 'MENU_SHORTAGE'
+  | 'SLOT_CHANGED'
+  | 'SLOT_UNAVAILABLE'
   | 'SLOT_FULL'
   | 'NO_PLAN'
   | 'PRICE_CHANGED'
   | 'STATE_CHANGED'
   | 'BATCH_HAS_HELD'
   | 'KEY_REUSED'
+  | 'RESOURCE_BUSY'
   | 'PAYMENT_PENDING'
   | 'CHANNEL_UNAVAILABLE'
   | 'PICKUP_INVALID'
@@ -53,6 +58,10 @@ export interface ApiSuccess<T> {
 
 export interface ApiErrorData {
   reason: ErrorReason
+  menuItemId?: string
+  expectedUnitPriceFen?: number
+  currentUnitPriceFen?: number
+  availableQty?: number
   alternativeSlotIds?: string[]
   currentState?: string
 }
@@ -166,21 +175,37 @@ export interface Slot {
   version: number
 }
 
-export interface OrderInputItem {
-  menuItemId: string
-  quantity: number
-}
-
-export interface Cart {
-  stallId: string
+export interface SlotCreate {
   serviceDate: string
-  items: OrderInputItem[]
+  startAt: string
+  endAt: string
+  quota: number
+  enabled: boolean
 }
 
-export interface SlotOffer {
-  slot: Slot
-  canBook: boolean
-  reasonCode?: string
+export interface SlotUpdate {
+  startAt: string
+  endAt: string
+  quota: number
+  enabled: boolean
+  version: number
+}
+
+export interface ShiftCreate {
+  stationId: string
+  serviceDate: string
+  startAt: string
+  endAt: string
+}
+
+export interface ShiftUpdate {
+  startAt: string
+  endAt: string
+  version: number
+}
+
+export interface VersionCommand {
+  version: number
 }
 
 export interface ConfirmedItem {
@@ -189,9 +214,31 @@ export interface ConfirmedItem {
   expectedUnitPriceFen: number
 }
 
+export interface Cart {
+  stallId: string
+  serviceDate: string
+  items: ConfirmedItem[]
+}
+
+export type SlotOfferReasonCode = 'SLOT_FULL' | 'NO_PLAN'
+
+export type SlotOffer =
+  | {
+      slot: Slot
+      canBook: true
+      reasonCode?: undefined
+    }
+  | {
+      slot: Slot
+      canBook: false
+      reasonCode: SlotOfferReasonCode
+    }
+
 export interface CreateOrder {
   stallId: string
   slotId: string
+  expectedSlotStartAt: string
+  expectedSlotEndAt: string
   items: ConfirmedItem[]
 }
 
@@ -228,7 +275,27 @@ export interface Refund {
   state: RefundState
 }
 
+/** M2 正式学生订单（严格对齐 openapi-m2-release.json Order，不含 M3/M4 演示字段） */
 export interface Order {
+  id: string
+  orderNo: string
+  stallId: string
+  stallName: string
+  pickupLocation: string
+  slot: Slot
+  items: OrderItem[]
+  totalFen: number
+  state: M2OrderState
+  version: number
+  createdAt: string
+  holdUntil: string
+  startedAt?: string
+  cancelledAt?: string
+  cancelReason?: CancelReason
+}
+
+/** M3/M4 演示用全周期订单（仅用于未上线后端模块的契约演示，与正式 M2 Order 解耦） */
+export interface DemoOrder {
   id: string
   orderNo: string
   stallId: string
@@ -249,6 +316,22 @@ export interface Order {
   pickupCode?: string
   payments: PaymentAttempt[]
   refunds: Refund[]
+}
+
+/** M2 批次开工回执（对齐 openapi-m2-release.json StartedBatch） */
+export interface StartedBatch {
+  id: string
+  stallId: string
+  stationId: string
+  variantId: string
+  slotId: string
+  planStart: string
+  planEnd: string
+  startedAt: string
+  paidQty: number
+  heldQty: 0
+  state: 'STARTED'
+  version: number
 }
 
 export interface StaffOrder {

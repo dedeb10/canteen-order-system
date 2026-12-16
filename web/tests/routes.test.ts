@@ -3,9 +3,11 @@ import { createPinia } from 'pinia'
 import { createMemoryHistory } from 'vue-router'
 import { beforeEach, describe, expect, it } from 'vitest'
 import App from '@/App.vue'
-import { authApi, resetMockState } from '@/api/client'
+import { adminApi, authApi, publicApi, resetMockState } from '@/api/client'
 import { createAppRouter } from '@/router'
+import { useCartStore } from '@/stores/cart'
 import { useSessionStore } from '@/stores/session'
+import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 async function mountAt(path: string, loginAs?: { loginName: string; password?: string }) {
   const pinia = createPinia()
@@ -70,32 +72,56 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     adminRedirect.unmount()
   })
 
-  it('renders authenticated student orders and updates available slots when switching serviceDate on /student/checkout', async () => {
+  it('renders authenticated student orders and updates available slots according to cart serviceDate on /student/checkout', async () => {
     const { wrapper: orders } = await mountAt('/student/orders', { loginName: 'student01' })
-    expect(orders.text()).toContain('482 916')
+    expect(orders.text()).toContain('CO202612071001')
     expect(orders.text()).toContain('川湘小炒档')
     expect(orders.text()).toContain('student01')
+    expect(orders.text()).not.toContain('立即支付')
     orders.unmount()
 
-    const { wrapper } = await mountAt('/student/checkout', { loginName: 'student01' })
+    // 空购物车访问 /student/checkout 不再自动补填演示数据
+    const { wrapper: emptyCheckout } = await mountAt('/student/checkout', { loginName: 'student01' })
+    expect(emptyCheckout.text()).toContain('暂无待预约的购物车餐品')
+    expect(emptyCheckout.text()).not.toContain('12:00 - 12:15')
+    emptyCheckout.unmount()
+
+    // 加入 2026-12-07 餐品后进入结算页，展示可预约时段并禁止配送文案
+    const menuToday = await publicApi.getMenu('7', DEFAULT_SERVICE_DATE)
+    const stalls1 = await publicApi.listStalls('1')
+    const stall7 = stalls1.find((s) => s.id === '7')!
+    const item81 = menuToday.find((m) => m.id === '81')!
+
+    const { wrapper, pinia } = await mountAt('/student/checkout', { loginName: 'student01' })
+    const cart = useCartStore(pinia)
+    cart.addItem(item81, stall7, 2)
+    await flushPromises()
+
     expect(wrapper.text()).toContain('12:00 - 12:15')
     expect(wrapper.text()).toContain('食堂窗口自提')
     expect(wrapper.text()).not.toContain('配送地址')
 
-    const dateButtons = wrapper.findAll('.date-tile')
-    expect(dateButtons.length).toBe(2)
-
-    await dateButtons[1].trigger('click')
+    // 切换为无时段的次日餐品后，时段清空且提交按钮禁用
+    await authApi.login('staff01', '123456')
+    const tomorrowItem = await adminApi.createMenuItem('7', {
+      serviceDate: '2026-12-08',
+      variantId: '61',
+      unitPriceFen: 1200,
+      quota: 20,
+      onSale: true,
+    })
+    await authApi.login('student01', '123456')
+    cart.addItem(tomorrowItem, stall7, 1, { replaceOnConflict: true })
     await flushPromises()
     expect(wrapper.text()).not.toContain('12:00 - 12:15')
     expect(wrapper.text()).toContain('2026-12-08')
     expect(wrapper.text()).toContain('暂无可预约时段')
     expect((wrapper.find('.submit-btn').element as HTMLButtonElement).disabled).toBe(true)
 
-    await dateButtons[0].trigger('click')
+    // 切回 2026-12-07 餐品后恢复可约时段
+    cart.addItem(item81, stall7, 2, { replaceOnConflict: true })
     await flushPromises()
     expect(wrapper.text()).toContain('12:00 - 12:15')
-    expect((wrapper.find('.submit-btn').element as HTMLButtonElement).disabled).toBe(false)
     wrapper.unmount()
   })
 
@@ -106,8 +132,8 @@ describe('three-portal layouts, routing and date-switch behavior', () => {
     const studentHops: Array<[string, string]> = [
       ['/student/dish/81', '加入购物车'],
       ['/student/cart', '购物车还是空的'],
-      ['/student/checkout', '选择取餐时间段'],
-      ['/student/orders', '482 916'],
+      ['/student/checkout', '暂无待预约的购物车餐品'],
+      ['/student/orders', 'CO202612071001'],
     ]
     for (const [path, marker] of studentHops) {
       await router.push(path)

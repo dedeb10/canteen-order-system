@@ -11,6 +11,7 @@ import type {
   CreateOrder,
   Dish,
   KitchenCard,
+  M2OrderState,
   MenuItem,
   Order,
   OrderState,
@@ -26,22 +27,29 @@ import type {
   Refund,
   Role,
   Shift,
+  ShiftCreate,
+  ShiftUpdate,
   Slot,
+  SlotCreate,
   SlotOffer,
+  SlotUpdate,
   StaffOrder,
   Stall,
   Station,
   Variant,
   VariantInput,
 } from '@/types/api'
+import { clearStudentSessionStorage } from '@/stores/cart'
 import { DEFAULT_SERVICE_DATE } from '@/utils/format'
 
 /**
- * M1 阶段 API 与 Mock 分层路由配置：
- * - M1 已对接真实后端接口（认证、公开食堂/档口/菜单、食堂/档口/菜品/工位/每日菜单/账号管理）：
- *   开发/生产默认关闭 Mock，直接请求真实 Spring Boot 后端（/api/v1）；仅当显式配置 VITE_ENABLE_MOCK=true 或在 Vitest 测试模式时启用 Mock。
- * - M2–M4 尚未实现后端的模块（下单/支付/取消、取餐时段、班次、KDS 订单看板与履约、统计概览、异常资金）：
- *   默认保留独立契约 Mock，并在页面显式标注演示来源；配置 VITE_MOCK_UNIMPLEMENTED=false 可全量直连后端。
+ * M1 + M2 阶段 API 与 Mock 分层路由配置：
+ * - M1/M2 已交付真实后端接口（认证、公开食堂/档口/菜单、食堂/档口/菜品/工位/每日菜单/账号管理、
+ *   以及 M2 学生试算/下单/列表/详情/取消、管理端取餐时段与工位班次增改查）：
+ *   全部走主客户端 `http`（`m1Client`）。开发/生产默认关闭 Mock 直连 Spring Boot（/api/v1），
+ *   绝不因 `VITE_MOCK_UNIMPLEMENTED` 默认值将 M2 已交付调用转回 `futureClient`。
+ * - M3–M4 尚未实现后端的模块（支付、退款、异常资金、KDS 看板/核销、档口全量订单台账、统计概览）：
+ *   保留在 `futureHttp` 独立演示客户端，并在页面显式标注演示来源。
  */
 // 测试环境强制启用契约 Mock，避免外部 shell 的 VITE_ENABLE_MOCK 环境变量污染测试结果
 export const isM1MockEnabled =
@@ -73,6 +81,7 @@ export const futureHttp =
 
 export function resetMockState(): void {
   mockController?.reset()
+  clearStudentSessionStorage()
   setCsrfToken(null, http)
   if (futureHttp !== http) {
     setCsrfToken(null, futureHttp)
@@ -158,36 +167,46 @@ export function createApiBundle(m1Client: AxiosInstance, futureClient: AxiosInst
       requestData<MenuItem>(m1Client, { method: 'GET', url: `/menu-items/${menuItemId}` }),
   }
 
-  // M2–M3 模块：学生预约试算、下单、取消与支付
+  // M2 真实接口：学生预约试算、下单、列表、详情与取消（全部走主客户端 m1Client）；M3 支付留待 futureClient
   const studentApi = {
-    slotOffers: (cart: Cart) =>
-      requestData<SlotOffer[]>(futureClient, {
+    slotOffers: (cart: Cart, signal?: AbortSignal) =>
+      requestData<SlotOffer[]>(m1Client, {
         method: 'POST',
         url: '/student/slot-offers',
         data: cart,
+        signal,
       }),
     createOrder: (payload: CreateOrder, idempotencyKey: string) =>
-      requestData<Order>(futureClient, {
+      requestData<Order>(m1Client, {
         method: 'POST',
         url: '/student/orders',
         data: payload,
         headers: { 'Idempotency-Key': idempotencyKey },
       }),
-    myOrders: (params?: { page?: number; pageSize?: number; state?: OrderState }) =>
-      requestData<PageResult<Order>>(futureClient, {
+    myOrders: (
+      params?: { page?: number; pageSize?: number; state?: M2OrderState },
+      signal?: AbortSignal,
+    ) =>
+      requestData<PageResult<Order>>(m1Client, {
         method: 'GET',
         url: '/student/orders',
         params,
+        signal,
       }),
-    getMyOrder: (orderId: string) =>
-      requestData<Order>(futureClient, { method: 'GET', url: `/student/orders/${orderId}` }),
+    getMyOrder: (orderId: string, signal?: AbortSignal) =>
+      requestData<Order>(m1Client, {
+        method: 'GET',
+        url: `/student/orders/${orderId}`,
+        signal,
+      }),
     cancelMyOrder: (orderId: string, version: number, idempotencyKey: string) =>
-      requestData<Order>(futureClient, {
+      requestData<Order>(m1Client, {
         method: 'POST',
         url: `/student/orders/${orderId}/cancel`,
         data: { version },
         headers: { 'Idempotency-Key': idempotencyKey },
       }),
+    // M3 演示接口（M2 前端页面禁止调用）
     createPayment: (
       orderId: string,
       channel: PaymentChannel,
@@ -402,62 +421,48 @@ export function createApiBundle(m1Client: AxiosInstance, futureClient: AxiosInst
         data: payload,
       }),
 
-    // M2 模块：取餐时段与工位班次
-    listSlots: (stallId: string, serviceDate: string) =>
-      requestData<Slot[]>(futureClient, {
+    // M2 真实接口：取餐时段与工位班次维护（六个操作全部走主客户端 m1Client）
+    listSlots: (stallId: string, serviceDate: string, signal?: AbortSignal) =>
+      requestData<Slot[]>(m1Client, {
         method: 'GET',
         url: `/staff/stalls/${stallId}/slots`,
         params: { serviceDate },
+        signal,
       }),
-    createSlot: (
-      stallId: string,
-      payload: {
-        serviceDate: string
-        startAt: string
-        endAt: string
-        quota: number
-        enabled: boolean
-      },
-    ) =>
-      requestData<Slot>(futureClient, {
+    createSlot: (stallId: string, payload: SlotCreate) =>
+      requestData<Slot>(m1Client, {
         method: 'POST',
         url: `/staff/stalls/${stallId}/slots`,
         data: payload,
       }),
-    updateSlot: (
-      stallId: string,
-      slotId: string,
-      payload: {
-        startAt: string
-        endAt: string
-        quota: number
-        enabled: boolean
-        version: number
-      },
-    ) =>
-      requestData<Slot>(futureClient, {
+    updateSlot: (stallId: string, slotId: string, payload: SlotUpdate) =>
+      requestData<Slot>(m1Client, {
         method: 'PUT',
         url: `/staff/stalls/${stallId}/slots/${slotId}`,
         data: payload,
       }),
 
-    listShifts: (stallId: string, serviceDate: string) =>
-      requestData<Shift[]>(futureClient, {
+    listShifts: (stallId: string, serviceDate: string, signal?: AbortSignal) =>
+      requestData<Shift[]>(m1Client, {
         method: 'GET',
         url: `/staff/stalls/${stallId}/shifts`,
         params: { serviceDate },
+        signal,
       }),
-    createShift: (
-      stallId: string,
-      payload: { stationId: string; serviceDate: string; startAt: string; endAt: string },
-    ) =>
-      requestData<Shift>(futureClient, {
+    createShift: (stallId: string, payload: ShiftCreate) =>
+      requestData<Shift>(m1Client, {
         method: 'POST',
         url: `/staff/stalls/${stallId}/shifts`,
         data: payload,
       }),
+    updateShift: (stallId: string, shiftId: string, payload: ShiftUpdate) =>
+      requestData<Shift>(m1Client, {
+        method: 'PUT',
+        url: `/staff/stalls/${stallId}/shifts/${shiftId}`,
+        data: payload,
+      }),
 
-    // M2 模块：档口订单查询
+    // M3/M4 演示模块：档口订单台账查詢
     listOrders: (
       stallId: string,
       params?: {

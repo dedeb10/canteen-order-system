@@ -7,7 +7,9 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import com.canteen.common.Ids;
 import com.canteen.dto.CatalogDTO;
+import com.canteen.entity.Schedule.Day;
 import com.canteen.exception.ApiException;
+import com.canteen.mapper.CapacityMapper;
 import com.canteen.mapper.CatalogMapper;
 import com.canteen.mapper.CatalogMapper.DishRow;
 import com.canteen.mapper.CatalogMapper.VariantRow;
@@ -15,15 +17,20 @@ import com.canteen.vo.CatalogVO;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @Transactional(readOnly = true)
 public class CatalogService {
     private final CatalogMapper catalog;
+    private final CapacityMapper capacity;
+    private final ScheduleTransactions transactions;
 
-    public CatalogService(CatalogMapper catalog) {
+    public CatalogService(CatalogMapper catalog, CapacityMapper capacity, ScheduleTransactions transactions) {
         this.catalog = catalog;
+        this.capacity = capacity;
+        this.transactions = transactions;
     }
 
     public List<CatalogVO.Canteen> canteens(boolean managed) {
@@ -170,6 +177,7 @@ public class CatalogService {
         if (year < 1000 || year > 9999) {
             throw ApiException.invalid("供餐日期超出支持范围");
         }
+        transactions.lockDay(new Day(stallId, input.serviceDate()));
         try {
             catalog.insertMenuItem(stallId, variantId, input);
         } catch (DuplicateKeyException ex) {
@@ -178,8 +186,10 @@ public class CatalogService {
         return catalog.menuItem(catalog.lastInsertedId(), false);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public CatalogVO.MenuItem updateMenuItem(long stallId, long id, CatalogDTO.MenuUpdate input) {
+        var day = new Day(stallId, require(capacity.menuDay(stallId, id)));
+        transactions.lock(day, false);
         var current = require(catalog.lockMenuItem(stallId, id));
         if (current.version() != input.version()) {
             throw ApiException.versionConflict();
@@ -187,7 +197,9 @@ public class CatalogService {
         if (input.quota() < current.occupied()) {
             throw ApiException.conflict("配额不得低于已占用份数");
         }
-        catalog.updateMenuItem(stallId, id, input);
+        if (catalog.updateMenuItem(stallId, id, input) != 1) {
+            throw ApiException.versionConflict();
+        }
         return catalog.menuItem(id, false);
     }
 

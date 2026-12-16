@@ -2,6 +2,10 @@ spring:
   application:
     name: canteen-order-system
   datasource:
+    # Session、鉴权和排程共用连接池，不能让单次排队耗尽 8 秒预算。
+    hikari:
+      connection-timeout: 1000
+      validation-timeout: 500
     url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_NAME:canteen_order_system}?connectionTimeZone=%2B08:00&forceConnectionTimeZoneToSession=true
     username: ${DB_USER}
     password: ${DB_PASSWORD}
@@ -41,8 +45,10 @@ springdoc:
   api-docs:
     version: OPENAPI_3_0
   swagger-ui:
-    urls-primary-name: M1 Release
+    urls-primary-name: M2 Release
     urls:
+      - name: M2 Release
+        url: /openapi/openapi-m2-release.json
       - name: M1 Release
         url: /openapi/openapi-m1-release.json
       - name: v0.2.0 (historical)

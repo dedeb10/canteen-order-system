@@ -37,6 +37,10 @@ const listError = ref('')
 const feedback = ref<{ type: 'success' | 'error'; text: string } | null>(null)
 const nowMs = ref(Date.now())
 
+// 详情抽屉固定 2000，二次取消确认弹层固定 3000，确保从详情入口取消时弹层始终位于抽屉与遮罩上方
+const DETAIL_POPUP_Z_INDEX = 2000
+const CANCEL_MODAL_Z_INDEX = 3000
+
 // 订单详情抽屉（真实调用 GET /student/orders/{orderId}）
 const detailVisible = ref(false)
 const detailLoading = ref(false)
@@ -220,6 +224,14 @@ function openCancelConfirm(order: Order) {
   cancelSessionStale.value = false
   cancelModalError.value = ''
   cancelModalOpen.value = true
+}
+
+function closeCancelConfirm() {
+  if (cancelSubmitting.value) return
+  cancelModalOpen.value = false
+  cancelSnapshot.value = null
+  cancelSessionStale.value = false
+  cancelModalError.value = ''
 }
 
 function isUnknownOutcomeError(err: unknown): boolean {
@@ -585,11 +597,12 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 订单详情弹窗（真实 GET /student/orders/{orderId}） -->
+    <!-- 订单详情弹窗（真实 GET /student/orders/{orderId}；固定层级低于二次取消确认弹层） -->
     <van-popup
       v-model:show="detailVisible"
       position="bottom"
       round
+      :z-index="DETAIL_POPUP_Z_INDEX"
       :style="{ maxWidth: '430px', left: '0', right: '0', margin: '0 auto' }"
     >
       <div v-if="activeOrder" class="detail-sheet">
@@ -682,7 +695,13 @@ onBeforeUnmount(() => {
     </van-popup>
 
     <!-- 主动取消二次确认弹层 -->
-    <div v-if="cancelModalOpen && cancelSnapshot" class="modal-mask" role="dialog" aria-modal="true">
+    <div
+      v-if="cancelModalOpen && cancelSnapshot"
+      class="modal-mask"
+      :style="{ zIndex: CANCEL_MODAL_Z_INDEX }"
+      role="dialog"
+      aria-modal="true"
+    >
       <div class="modal-card">
         <div class="modal-title">确认取消预约订单？</div>
         <p class="modal-desc">
@@ -691,7 +710,12 @@ onBeforeUnmount(() => {
         </p>
         <div v-if="cancelModalError" class="modal-error" role="alert">{{ cancelModalError }}</div>
         <div class="modal-actions">
-          <button type="button" class="outline-btn" @click="cancelModalOpen = false">
+          <button
+            type="button"
+            class="outline-btn"
+            :disabled="cancelSubmitting"
+            @click="closeCancelConfirm"
+          >
             关闭
           </button>
           <button
@@ -1189,7 +1213,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   padding: 18px;
-  z-index: 60;
+  /* 必须高于 Vant 详情抽屉的 z-index: 2000，避免从详情入口取消时确认弹层被遮挡 */
+  z-index: 3000;
 }
 
 .modal-card {
@@ -1198,6 +1223,7 @@ onBeforeUnmount(() => {
   background: #ffffff;
   border-radius: 16px;
   padding: 18px;
+  box-shadow: 0 20px 44px rgba(31, 25, 22, 0.24);
 }
 
 .modal-title {

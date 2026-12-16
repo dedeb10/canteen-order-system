@@ -1235,6 +1235,106 @@ describe('M2 Reservation, Order Lifecycle & Stall Capacity Suite (0.4.0-m2)', ()
     wrapper.unmount()
   })
 
+  it('[F04] stacks cancel confirmation modal above detail drawer, emits zero POST on close, emits single POST on confirm, and releases quota', async () => {
+    // 先记录取消前订单 10001（菜品 81 × 2，时段 31）的资源占用快照
+    await authApi.login('staff01', '123456')
+    const menuBefore = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find(
+      (m) => m.id === '81',
+    )!
+    const slotBefore = (await adminApi.listSlots('7', DEFAULT_SERVICE_DATE)).find(
+      (s) => s.id === '31',
+    )!
+    await authApi.logout()
+
+    const baseAdapter = http.defaults.adapter as AxiosAdapter
+    const cancelCalls: Array<{ url: string; key: string; body: unknown }> = []
+    http.defaults.adapter = async (config) => {
+      const method = (config.method || 'GET').toUpperCase()
+      const url = config.url || ''
+      if (method === 'POST' && /^\/student\/orders\/\d+\/cancel$/.test(url)) {
+        cancelCalls.push({
+          url,
+          key: String(extractHeaders(config)['Idempotency-Key'] || ''),
+          body: JSON.parse(String(config.data)),
+        })
+      }
+      return baseAdapter(config)
+    }
+
+    const { wrapper } = await mountApp('/student/orders', { loginName: 'student01' })
+
+    // 1. 打开 10001 的订单详情抽屉
+    const card10001 = wrapper
+      .findAll('.order-card')
+      .find((c) => c.text().includes('CO202612071001'))!
+    await card10001.find('.outline-btn').trigger('click')
+    await flushPromises()
+
+    const detailSheet = wrapper.find('.detail-sheet')
+    expect(detailSheet.exists()).toBe(true)
+    expect(detailSheet.text()).toContain('CO202612071001')
+
+    // 2. 从详情抽屉内点击「取消该订单」 -> 二次确认弹窗显示，且 z-index 严格高于 van-popup 与 van-overlay
+    const detailCancelBtn = detailSheet.find('.cancel-btn')
+    expect(detailCancelBtn.exists()).toBe(true)
+    await detailCancelBtn.trigger('click')
+    await flushPromises()
+
+    const modalMask = wrapper.find('.modal-mask')
+    expect(modalMask.exists()).toBe(true)
+    expect(modalMask.text()).toContain('确认取消预约订单？')
+    expect(modalMask.text()).toContain('CO202612071001')
+
+    const popupEl = wrapper.find('.van-popup').element as HTMLElement
+    const overlayEl = wrapper.find('.van-overlay').element as HTMLElement
+    const modalEl = modalMask.element as HTMLElement
+    expect(Number(modalEl.style.zIndex)).toBeGreaterThan(Number(popupEl.style.zIndex))
+    expect(Number(modalEl.style.zIndex)).toBeGreaterThan(Number(overlayEl.style.zIndex))
+
+    // 3. 点击弹层内「关闭」 -> 弹层关闭，详情抽屉保留，绝不发出取消 POST
+    const modalCloseBtn = modalMask.find('.outline-btn')
+    await modalCloseBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.modal-mask').exists()).toBe(false)
+    expect(wrapper.find('.detail-sheet').exists()).toBe(true)
+    expect(cancelCalls).toHaveLength(0)
+
+    // 4. 再次从详情抽屉点击「取消该订单」，连续双击「确认取消订单」 -> 只发出 1 次 POST /cancel
+    await wrapper.find('.detail-sheet .cancel-btn').trigger('click')
+    await flushPromises()
+    const confirmBtn = wrapper.find('.modal-mask .danger-confirm-btn')
+    await Promise.all([confirmBtn.trigger('click'), confirmBtn.trigger('click')])
+    await flushPromises()
+
+    expect(cancelCalls).toHaveLength(1)
+    expect(cancelCalls[0].url).toBe('/student/orders/10001/cancel')
+    expect(cancelCalls[0].body).toEqual({ version: 0 })
+    expect(cancelCalls[0].key).toBeTruthy()
+
+    // 5. 确认弹窗关闭，详情抽屉与列表同步变更为「已取消 / 本人主动取消」，详情内取消按钮隐藏
+    expect(wrapper.find('.modal-mask').exists()).toBe(false)
+    expect(wrapper.find('.detail-sheet').text()).toContain('已取消')
+    expect(wrapper.find('.detail-sheet').text()).toContain('本人主动取消')
+    expect(wrapper.find('.detail-sheet .cancel-btn').exists()).toBe(false)
+    const updatedCard = wrapper
+      .findAll('.order-card')
+      .find((c) => c.text().includes('CO202612071001'))!
+    expect(updatedCard.text()).toContain('已取消')
+    wrapper.unmount()
+
+    // 6. 验证菜品与取餐时段名额已释放（订单 10001 占用 2 份）
+    await authApi.login('staff01', '123456')
+    const menuAfter = (await adminApi.listMenuItems('7', DEFAULT_SERVICE_DATE)).find(
+      (m) => m.id === '81',
+    )!
+    const slotAfter = (await adminApi.listSlots('7', DEFAULT_SERVICE_DATE)).find(
+      (s) => s.id === '31',
+    )!
+    expect(menuAfter.occupied).toBe(menuBefore.occupied - 2)
+    expect(slotAfter.occupied).toBe(slotBefore.occupied - 2)
+    expect(slotAfter.remaining).toBe(slotBefore.remaining + 2)
+  })
+
   // =========================================================================
   // 5. Real Admin Prep Component Interactions (F05)
   // =========================================================================

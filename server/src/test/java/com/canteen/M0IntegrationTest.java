@@ -106,9 +106,12 @@ class M0IntegrationTest {
     void swaggerUiDefaultsToTheReleaseContractAndRetainsTheHistoricalContract() {
         assertThat(http.getForObject("/swagger-ui/index.html", String.class)).contains("swagger-ui");
         var config = http.getForObject("/v3/api-docs/swagger-config", JsonNode.class);
-        assertThat(config.path("urls.primaryName").asText()).isEqualTo("M1 Release");
+        assertThat(config.path("urls.primaryName").asText()).isEqualTo("M2 Release");
         assertThat(config.path("urls")).extracting(n -> n.path("url").asText())
-                .containsExactlyInAnyOrder("/openapi/openapi-m1-release.json", "/openapi/openapi-v0.2.0.json");
+                .containsExactlyInAnyOrder("/openapi/openapi-m2-release.json",
+                        "/openapi/openapi-m1-release.json", "/openapi/openapi-v0.2.0.json");
+        assertThat(http.getForObject("/openapi/openapi-m2-release.json", JsonNode.class).at("/info/version").asText())
+                .isEqualTo("0.4.0-m2");
         assertThat(http.getForObject("/openapi/openapi-m1-release.json", JsonNode.class).at("/info/version").asText())
                 .isEqualTo("0.3.0-m1");
         var contract = http.getForObject("/openapi/openapi-v0.2.0.json", JsonNode.class);

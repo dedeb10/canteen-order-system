@@ -17,7 +17,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 public class ApiExceptionHandler {
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<Result<Result.ErrorData>> businessError(ApiException ex) {
-        return ResponseEntity.status(ex.status()).body(Result.error(ex.getMessage(), ex.reason()));
+        return ResponseEntity.status(ex.status()).body(new Result<>(0, ex.getMessage(), ex.data()));
     }
 
     @ResponseStatus(HttpStatus.BAD_REQUEST)

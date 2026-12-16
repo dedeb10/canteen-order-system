@@ -15,7 +15,7 @@ import org.springframework.core.io.Resource;
 public class OpenApiConfig {
     private final OpenAPI release;
 
-    public OpenApiConfig(@Value("classpath:static/openapi/openapi-m1-release.json") Resource contract) throws IOException {
+    public OpenApiConfig(@Value("classpath:static/openapi/openapi-m2-release.json") Resource contract) throws IOException {
         try (var input = contract.getInputStream()) {
             release = Json.mapper().readValue(input, OpenAPI.class);
         }
@@ -28,12 +28,12 @@ public class OpenApiConfig {
     }
 
     @Bean
-    OpenApiCustomizer m1ReleaseDocumentation() {
+    OpenApiCustomizer releaseDocumentation() {
         return generated -> {
             var actualPaths = generated.getPaths();
             var releasePaths = new Paths();
             if (actualPaths.size() != release.getPaths().size()) {
-                throw new IllegalStateException("Controller 路径数量与 M1 发布契约不一致");
+                throw new IllegalStateException("Controller 路径数量与 M2 发布契约不一致");
             }
             release.getPaths().forEach((path, documented) -> {
                 var servers = documented.getServers() != null ? documented.getServers() : release.getServers();

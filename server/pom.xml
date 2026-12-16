@@ -16,6 +16,8 @@
         <java.version>21</java.version>
         <m1.release.contract.commit>6fc60af29a4b1d5edb069eb3e502f843b3df3a3b</m1.release.contract.commit>
         <m1.release.contract.sha256>15f1e0e571b3f60e226d06373187bd17f95d4b29910505bc73d84ec466588536</m1.release.contract.sha256>
+        <m2.release.contract.commit>ea9c4449608b059f040df387a35a8c8f15ed4e8e</m2.release.contract.commit>
+        <m2.release.contract.sha256>17c5b037bfabe24bb9ade66cc1c3e6c3bf532e8a2f6f869f0471c94fd0288cd1</m2.release.contract.sha256>
     </properties>
     <dependencies>
         <dependency>
@@ -86,63 +88,76 @@
                 <artifactId>maven-antrun-plugin</artifactId>
                 <executions>
                     <execution>
-                        <id>package-m1-release-contract</id>
+                        <id>package-release-contracts</id>
                         <phase>generate-resources</phase>
                         <goals><goal>run</goal></goals>
                         <configuration>
                             <target xmlns:if="ant:if">
-                                <exec executable="git" dir="${project.basedir}/.." failonerror="true">
-                                    <arg value="cat-file"/>
-                                    <arg value="--batch-check=%(objectname) %(objecttype)"/>
-                                    <redirector inputstring="${m1.release.contract.commit}"
-                                                outputproperty="m1.contract.localObject"/>
-                                </exec>
-                                <condition property="m1.contract.missing">
-                                    <not>
-                                        <equals arg1="${m1.contract.localObject}"
-                                                arg2="${m1.release.contract.commit} commit" trim="true"/>
-                                    </not>
-                                </condition>
-                                <echo if:set="m1.contract.missing" level="info"
-                                      message="Fetching pinned M1 release contract ${m1.release.contract.commit} from origin"/>
-                                <exec if:set="m1.contract.missing" executable="git"
-                                      dir="${project.basedir}/.." failonerror="true">
-                                    <env key="GIT_TERMINAL_PROMPT" value="0"/>
-                                    <arg value="fetch"/>
-                                    <arg value="--no-tags"/>
-                                    <arg value="--no-recurse-submodules"/>
-                                    <arg value="--no-write-fetch-head"/>
-                                    <arg value="origin"/>
-                                    <arg value="${m1.release.contract.commit}"/>
-                                </exec>
-                                <exec executable="git" dir="${project.basedir}/.." failonerror="true"
-                                      outputproperty="m1.contract.actualCommit">
-                                    <arg value="rev-parse"/>
-                                    <arg value="--verify"/>
-                                    <arg value="${m1.release.contract.commit}^{commit}"/>
-                                </exec>
-                                <fail message="M1 release contract commit does not match the pinned commit">
-                                    <condition>
-                                        <not><equals arg1="${m1.contract.actualCommit}" arg2="${m1.release.contract.commit}" trim="true"/></not>
-                                    </condition>
-                                </fail>
-                                <exec executable="git" dir="${project.basedir}/.." failonerror="true" logError="true">
-                                    <arg value="cat-file"/>
-                                    <arg value="blob"/>
-                                    <arg value="${m1.release.contract.commit}:docs/api/openapi-m1-release.json"/>
-                                    <redirector binaryOutput="true"
-                                                output="${project.build.directory}/openapi-m1-release.json"/>
-                                </exec>
-                                <checksum file="${project.build.directory}/openapi-m1-release.json" algorithm="SHA-256"
-                                          property="m1.contract.actualSha256"/>
-                                <fail message="M1 release contract SHA-256 does not match the pinned digest">
-                                    <condition>
-                                        <not><equals arg1="${m1.contract.actualSha256}" arg2="${m1.release.contract.sha256}"/></not>
-                                    </condition>
-                                </fail>
-                                <copy file="${project.build.directory}/openapi-m1-release.json"
-                                      todir="${project.build.outputDirectory}/static/openapi" overwrite="true"/>
-                                <echo level="info" message="Verified M1 release contract ${m1.release.contract.commit}, SHA-256 ${m1.contract.actualSha256}"/>
+                                <macrodef name="package-contract">
+                                    <attribute name="name"/>
+                                    <attribute name="commit"/>
+                                    <attribute name="digest"/>
+                                    <sequential>
+                                        <local name="localObject"/>
+                                        <local name="missing"/>
+                                        <local name="actualCommit"/>
+                                        <local name="actualSha256"/>
+                                        <exec executable="git" dir="${project.basedir}/.." failonerror="true">
+                                            <arg value="cat-file"/>
+                                            <arg value="--batch-check=%(objectname) %(objecttype)"/>
+                                            <redirector inputstring="@{commit}"
+                                                        outputproperty="localObject"/>
+                                        </exec>
+                                        <condition property="missing">
+                                            <not>
+                                                <equals arg1="${localObject}"
+                                                        arg2="@{commit} commit" trim="true"/>
+                                            </not>
+                                        </condition>
+                                        <echo if:set="missing" level="info"
+                                              message="Fetching pinned @{name} release contract @{commit} from origin"/>
+                                        <exec if:set="missing" executable="git"
+                                              dir="${project.basedir}/.." failonerror="true">
+                                            <env key="GIT_TERMINAL_PROMPT" value="0"/>
+                                            <arg value="fetch"/>
+                                            <arg value="--no-tags"/>
+                                            <arg value="--no-recurse-submodules"/>
+                                            <arg value="--no-write-fetch-head"/>
+                                            <arg value="origin"/>
+                                            <arg value="@{commit}"/>
+                                        </exec>
+                                        <exec executable="git" dir="${project.basedir}/.." failonerror="true"
+                                              outputproperty="actualCommit">
+                                            <arg value="rev-parse"/>
+                                            <arg value="--verify"/>
+                                            <arg value="@{commit}^{commit}"/>
+                                        </exec>
+                                        <fail message="@{name} release contract commit does not match the pinned commit">
+                                            <condition>
+                                                <not><equals arg1="${actualCommit}" arg2="@{commit}" trim="true"/></not>
+                                            </condition>
+                                        </fail>
+                                        <exec executable="git" dir="${project.basedir}/.." failonerror="true" logError="true">
+                                            <arg value="cat-file"/>
+                                            <arg value="blob"/>
+                                            <arg value="@{commit}:docs/api/openapi-@{name}-release.json"/>
+                                            <redirector binaryOutput="true"
+                                                        output="${project.build.directory}/openapi-@{name}-release.json"/>
+                                        </exec>
+                                        <checksum file="${project.build.directory}/openapi-@{name}-release.json" algorithm="SHA-256"
+                                                  property="actualSha256"/>
+                                        <fail message="@{name} release contract SHA-256 does not match the pinned digest">
+                                            <condition>
+                                                <not><equals arg1="${actualSha256}" arg2="@{digest}"/></not>
+                                            </condition>
+                                        </fail>
+                                        <copy file="${project.build.directory}/openapi-@{name}-release.json"
+                                              todir="${project.build.outputDirectory}/static/openapi" overwrite="true"/>
+                                        <echo level="info" message="Verified @{name} release contract @{commit}, SHA-256 ${actualSha256}"/>
+                                    </sequential>
+                                </macrodef>
+                                <package-contract name="m1" commit="${m1.release.contract.commit}" digest="${m1.release.contract.sha256}"/>
+                                <package-contract name="m2" commit="${m2.release.contract.commit}" digest="${m2.release.contract.sha256}"/>
                             </target>
                         </configuration>
                     </execution>
